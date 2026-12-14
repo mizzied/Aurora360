@@ -106,8 +106,19 @@ if host_os == 'darwin'
   metalframework = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   ppc_ss.add(when: 'CONFIG_XBOX360', if_true: [files('xenos_metal.m'), metalframework])
 else
-  # no host GPU backend yet: the software renderer draws Xenos
+  # tunables for hosts without the Metal backend
   ppc_ss.add(when: 'CONFIG_XBOX360', if_true: files('xenos_host_stub.c'))
+  if host_os == 'windows'
+    # Xenos on Direct3D 12 (in progress; X360_GPU=d3d12)
+    x360_d3d12 = [cc.find_library('d3d12', required: false),
+                  cc.find_library('dxgi', required: false),
+                  cc.find_library('dxguid', required: false)]
+    if (cc.has_header('d3d12.h') and x360_d3d12[0].found() and
+        x360_d3d12[1].found() and x360_d3d12[2].found())
+      ppc_ss.add(when: 'CONFIG_XBOX360', if_true: [files('xenos_d3d12.c'),
+          x360_d3d12, declare_dependency(compile_args: '-DCONFIG_XENOS_D3D12')])
+    endif
+  endif
 endif
 # XMA audio decoding (optional): FFmpeg's xma2 decoder
 x360_avcodec = dependency('libavcodec', required: false)

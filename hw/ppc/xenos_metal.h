@@ -35,7 +35,8 @@ extern unsigned xenos_metal_framelog;
 extern unsigned xenos_metal_swlog;
 extern int xenos_metal_vsconc;       /* X360_CTL vsconc=0|1 */
 
-#ifdef CONFIG_DARWIN
+#if defined(CONFIG_DARWIN) || defined(CONFIG_XENOS_D3D12)
+/* a host GPU backend: xenos_metal.m (macOS) or xenos_d3d12.c (Windows) */
 /* Take over rendering if a suitable GPU exists (X360_GPU=soft disables). */
 bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size);
 bool xenos_metal_enabled(void);
