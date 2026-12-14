@@ -240,7 +240,7 @@ static void ctx_init(ShaderCtx *c, unsigned nregs, bool pixel)
     (void)nregs;    /* shaders may read registers beyond VS/PS_REGS */
     memset(c->r, 0, sizeof(Vec4) * 64);
     if (pixel) {
-        memset(c->exp, 0, sizeof(Vec4) * 4);
+        memset(&c->exp[0], 0, sizeof(c->exp[0]) * 4);   /* exports 0-3 */
         memset(&c->exp[61], 0, sizeof(Vec4));
     } else {
         memset(c->exp, 0, sizeof(Vec4) * 16);
@@ -1891,7 +1891,7 @@ static void flush_jobs(void)
 
 static void pool_start(void)
 {
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    long cpus = g_get_num_processors();      /* portable (no sysconf on Windows) */
     const char *e = getenv("X360_GPU_THREADS");
 
     pool.n = e ? atoi(e) : (int)MIN(MAX(cpus - 2, 0), XENOS_MAX_WORKERS);

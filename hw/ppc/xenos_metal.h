@@ -8,9 +8,6 @@
 
 #include "xenos_gpu.h"
 
-#ifdef CONFIG_DARWIN
-/* Take over rendering if a suitable GPU exists (X360_GPU=soft disables). */
-bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size);
 /*
  * Guest RAM write tracking for the texture cache (xbox360.c): epochs of
  * the last write to each page, from QEMU's dirty log (CPU and device
@@ -20,6 +17,27 @@ uint32_t x360_ram_epoch_now(void);
 uint32_t x360_ram_written_epoch(uint32_t addr, uint32_t len);
 void x360_ram_gpu_wrote(uint32_t addr, uint32_t len);
 bool x360_ram_tracks_cpu(void);
+
+/*
+ * Host GPU backend tunables, set from X360_CTL by xbox360.c on every host.
+ * Defined by the backend, or by xenos_host_stub.c where there is none.
+ */
+extern int xenos_metal_decode_all;
+extern int xenos_metal_hostrt_live;
+extern uint32_t xenos_metal_skip_ps;
+/* runtime shader defines (X360_CTL defs=), bumped gen = new pipelines */
+extern char xenos_metal_defs[128];
+extern int xenos_metal_prof;     /* X360_CTL prof=1: per-draw GPU times */
+/* set on the command processor thread (deferred completion callbacks) */
+extern __thread bool xenos_metal_on_cp_thread;
+extern unsigned xenos_metal_defs_gen;
+extern unsigned xenos_metal_framelog;
+extern unsigned xenos_metal_swlog;
+extern int xenos_metal_vsconc;       /* X360_CTL vsconc=0|1 */
+
+#ifdef CONFIG_DARWIN
+/* Take over rendering if a suitable GPU exists (X360_GPU=soft disables). */
+bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size);
 bool xenos_metal_enabled(void);
 /* Record a draw; false = not supported here (use the software renderer). */
 bool xenos_metal_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
@@ -41,18 +59,6 @@ void xenos_metal_flush(void);
 bool xenos_metal_mem_write(uint32_t addr, uint32_t le_value);
 void xenos_metal_stats(char *buf, size_t len);
 void xenos_metal_counters(uint64_t c[5]);
-extern int xenos_metal_decode_all;
-extern int xenos_metal_hostrt_live;
-extern uint32_t xenos_metal_skip_ps;
-/* runtime shader defines (X360_CTL defs=), bumped gen = new pipelines */
-extern char xenos_metal_defs[128];
-extern int xenos_metal_prof;     /* X360_CTL prof=1: per-draw GPU times */
-/* set on the command processor thread (deferred completion callbacks) */
-extern __thread bool xenos_metal_on_cp_thread;
-extern unsigned xenos_metal_defs_gen;
-extern unsigned xenos_metal_framelog;
-extern unsigned xenos_metal_swlog;
-extern int xenos_metal_vsconc;       /* X360_CTL vsconc=0|1 */
 #else
 static inline bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size)
 {

@@ -41,6 +41,7 @@ static int tex_binding(Tx *t, unsigned slot, unsigned filter)
     return -1;
 }
 
+#undef OUT                              /* <windows.h> defines it */
 #define OUT(...) g_string_append_printf(t->s, __VA_ARGS__)
 
 static const char comp[] = "xyzw";

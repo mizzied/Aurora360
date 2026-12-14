@@ -554,17 +554,17 @@ static void odd_packet(X360Sata *d)
         fprintf(stderr, "%s: MODE SENSE %02x from pc %08x lr %08x chain",
                 d->name, c[2], (uint32_t)env->nip, (uint32_t)env->lr);
         for (int i = 0; i < 8 && sp; i++) {
-            uint8_t b[4];
+            uint8_t w[4];
             uint32_t prev;
-            if (cpu_memory_rw_debug(current_cpu, sp, b, 4, false)) {
+            if (cpu_memory_rw_debug(current_cpu, sp, w, 4, false)) {
                 break;
             }
-            prev = ldl_be_p(b);
+            prev = ldl_be_p(w);
             if (!prev ||
-                cpu_memory_rw_debug(current_cpu, prev - 8, b, 4, false)) {
+                cpu_memory_rw_debug(current_cpu, prev - 8, w, 4, false)) {
                 break;
             }
-            fprintf(stderr, " %08x", ldl_be_p(b));
+            fprintf(stderr, " %08x", ldl_be_p(w));
             sp = prev;
         }
         fprintf(stderr, "\n");

@@ -49,9 +49,12 @@ ppc_system_ss.add(files(
 ))
 ppc_system_ss.add(when: 'CONFIG_TCG', if_true: files(
   'mmu_helper.c',
-  'xrec.c',
 ), if_false: files(
   'tcg-stub.c',
+))
+# xrec emits AArch64 code; elsewhere TCG translates every block
+ppc_system_ss.add(when: 'CONFIG_TCG', if_true: files(
+  host_arch == 'aarch64' ? 'xrec.c' : 'xrec-stub.c',
 ))
 ppc_system_ss.add(when: 'CONFIG_KVM', if_true: files('kvm.c'))
 

@@ -105,6 +105,9 @@ if host_os == 'darwin'
   # Xenos on the host GPU (Metal); the shader library is #embed'ed
   metalframework = dependency('appleframeworks', modules: ['Metal', 'Foundation'])
   ppc_ss.add(when: 'CONFIG_XBOX360', if_true: [files('xenos_metal.m'), metalframework])
+else
+  # no host GPU backend yet: the software renderer draws Xenos
+  ppc_ss.add(when: 'CONFIG_XBOX360', if_true: files('xenos_host_stub.c'))
 endif
 # XMA audio decoding (optional): FFmpeg's xma2 decoder
 x360_avcodec = dependency('libavcodec', required: false)

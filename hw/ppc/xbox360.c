@@ -2551,7 +2551,6 @@ static void x360_mc_command(Xbox360MachineState *s, uint32_t cmd)
 #define XE_ZPASS_SAMPLES    1000        /* reported by every occlusion query */
 #define X360_IRQ_XPS        0x54
 
-static void iic_raise(Xbox360MachineState *s, int n, unsigned vec);
 static bool edram_read(Xbox360MachineState *s, hwaddr addr, uint32_t *v);
 static bool edram_write(Xbox360MachineState *s, hwaddr addr, uint32_t v);
 
@@ -3156,7 +3155,7 @@ static bool xe_packet(Xbox360MachineState *s, XeStream *st, uint32_t *ib_addr,
          * reports a fixed number of passed samples ("visible").
          */
         uint32_t a = XR(XREG_RB_SAMPLE_COUNT_ADDR) & 0x1ffffffc;
-        bool end;
+        bool query_end;
 
         if (n >= 1) {
             xe_next(st);                        /* initiator */
@@ -3164,17 +3163,18 @@ static bool xe_packet(Xbox360MachineState *s, XeStream *st, uint32_t *ib_addr,
         if (!a) {
             break;
         }
-        end = (ldl_be_phys(&address_space_memory, a + 0x10) == 0xFFFFFEED &&
-               ldl_be_phys(&address_space_memory, a + 0x14) == 0xFFFFFEED) ||
-              (ldl_be_phys(&address_space_memory, a + 0x08) == 0xFFFFFEED &&
-               ldl_be_phys(&address_space_memory, a + 0x0c) == 0xFFFFFEED);
+        query_end =
+            (ldl_be_phys(&address_space_memory, a + 0x10) == 0xFFFFFEED &&
+             ldl_be_phys(&address_space_memory, a + 0x14) == 0xFFFFFEED) ||
+            (ldl_be_phys(&address_space_memory, a + 0x08) == 0xFFFFFEED &&
+             ldl_be_phys(&address_space_memory, a + 0x0c) == 0xFFFFFEED);
         if (CGETENV("X360_FENCELOG")) {
-            fprintf(stderr, "ZPD %08x %s\n", a, end ? "end" : "begin");
+            fprintf(stderr, "ZPD %08x %s\n", a, query_end ? "end" : "begin");
         }
         for (int i = 0; i < 8; i++) {
             /* xe_fence_write stores little-endian at a 4-aligned address */
-            xe_fence_write(a + i * 4,
-                           end && (i == 0 || i == 4) ? XE_ZPASS_SAMPLES : 0);
+            xe_fence_write(a + i * 4, query_end && (i == 0 || i == 4) ?
+                                      XE_ZPASS_SAMPLES : 0);
         }
         break;
     }

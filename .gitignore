@@ -1,5 +1,6 @@
 /GNUmakefile
 /build/
+/build-win/
 /roms/hexagon-firmware-build/
 /.cache/
 /.vscode/
