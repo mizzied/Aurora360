@@ -24,8 +24,16 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "xenos_gpu.h"
 #include "xenos_metal.h"
+#include "xenos_d3d12_dxc.h"
+
+/* the shared shader library (HLSL port of xenos_common.metal) */
+static const char common_hlsl[] = {
+#embed "xenos_common.hlsl"
+    , 0
+};
 
 static struct {
     bool up;                        /* device and guest RAM mapping ready */
@@ -44,6 +52,10 @@ static struct {
     D3D_FEATURE_LEVEL fl;
     bool rov;
     char name[128];
+    /* base compute pipelines (XE_BASE), sharing one root signature */
+    ID3D12RootSignature *base_rs;
+    ID3D12PipelineState *resolve, *clear, *memwrite;
+    char dxc_dir[MAX_PATH];
 } d;
 
 #define D3D_FAIL(hr, what) \
@@ -374,6 +386,90 @@ out:
 }
 
 /* ------------------------------------------------------------------ */
+/* shaders                                                             */
+
+/* compile an entry point of the shared library; NULL on error (reported) */
+static void *compile_hlsl(const char *entry, const char *profile,
+                          const char *const *defs, unsigned ndefs,
+                          size_t *size)
+{
+    char *err = NULL;
+    void *blob = xenos_dxc_compile(common_hlsl, sizeof(common_hlsl) - 1,
+                                   entry, profile, defs, ndefs, size, &err);
+
+    if (!blob) {
+        error_report("xenos-d3d12: %s: %s", entry, err ? err : "failed");
+    }
+    free(err);
+    return blob;
+}
+
+static ID3D12PipelineState *compute_pso(ID3D12RootSignature *rs,
+                                        const void *blob, size_t size,
+                                        const char *what)
+{
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {
+        .pRootSignature = rs,
+        .CS = { blob, size },
+    };
+    ID3D12PipelineState *pso = NULL;
+
+    if (D3D_FAIL(ID3D12Device_CreateComputePipelineState(
+                     d.dev, &pd, &IID_ID3D12PipelineState, (void **)&pso),
+                 what)) {
+        return NULL;
+    }
+    return pso;
+}
+
+/*
+ * The base kernels (resolve, clear, memory writes): compiled once at
+ * start.  Their root signature is embedded in the library
+ * ([RootSignature(XE_BASE_RS)]) and taken from the first blob.
+ */
+static bool base_pipelines(void)
+{
+    static const char *const defs[] = { "XE_BASE" };
+    static const char *const entries[] = {
+        "xe_resolve", "xe_clear", "xe_memwrite",
+    };
+    ID3D12PipelineState **psos[] = { &d.resolve, &d.clear, &d.memwrite };
+    int64_t t0 = get_clock_realtime();
+    char *err = NULL;
+    bool ok = true;
+
+    if (!xenos_dxc_init(d.dxc_dir, sizeof(d.dxc_dir), &err)) {
+        error_report("xenos-d3d12: %s", err ? err : "no DXC");
+        free(err);
+        return false;
+    }
+    for (int i = 0; i < ARRAY_SIZE(entries) && ok; i++) {
+        size_t size;
+        void *blob = compile_hlsl(entries[i], "cs_6_0", defs, 1, &size);
+
+        if (!blob) {
+            ok = false;
+            break;
+        }
+        if (!d.base_rs &&
+            D3D_FAIL(ID3D12Device_CreateRootSignature(
+                         d.dev, 0, blob, size, &IID_ID3D12RootSignature,
+                         (void **)&d.base_rs), "base root signature")) {
+            ok = false;
+        } else {
+            *psos[i] = compute_pso(d.base_rs, blob, size, entries[i]);
+            ok = *psos[i] != NULL;
+        }
+        free(blob);
+    }
+    if (ok) {
+        info_report("xenos-d3d12: base pipelines ready (DXC from %s, %" PRId64
+                    " ms)", d.dxc_dir, (get_clock_realtime() - t0) / 1000000);
+    }
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
 /* interface (xenos_metal.h)                                           */
 
 bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size)
@@ -394,6 +490,9 @@ bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size)
     if (!d.rov) {
         warn_report("xenos-d3d12: no rasterizer ordered views: exact EDRAM "
                     "emulation will not be available on this GPU");
+    }
+    if (!base_pipelines()) {
+        error_report("xenos-d3d12: shader library unavailable");
     }
     return false;                   /* not taking over rendering yet */
 }

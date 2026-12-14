@@ -115,7 +115,9 @@ else
                   cc.find_library('dxguid', required: false)]
     if (cc.has_header('d3d12.h') and x360_d3d12[0].found() and
         x360_d3d12[1].found() and x360_d3d12[2].found())
-      ppc_ss.add(when: 'CONFIG_XBOX360', if_true: [files('xenos_d3d12.c'),
+      # xenos_d3d12_dxc.cpp: DXC's API is C++ only (loaded at run time)
+      ppc_ss.add(when: 'CONFIG_XBOX360', if_true: [files('xenos_d3d12.c',
+                                                        'xenos_d3d12_dxc.cpp'),
           x360_d3d12, declare_dependency(compile_args: '-DCONFIG_XENOS_D3D12')])
     endif
   endif
