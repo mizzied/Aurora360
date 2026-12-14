@@ -2107,6 +2107,12 @@ static void do_resolve(XenosGPU *g, int rx0, int ry0, int rx1, int ry1)
     }
 }
 
+/* the software resolve, for host backends to check theirs against */
+void xenos_sw_resolve(XenosGPU *g, int x0, int y0, int x1, int y1)
+{
+    do_resolve(g, x0, y0, x1, y1);
+}
+
 /* ------------------------------------------------------------------ */
 /* draw entry                                                          */
 

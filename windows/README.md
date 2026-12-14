@@ -32,7 +32,7 @@ options (NAND dump, keys, disks, network) are in
 | --- | --- |
 | Build | compiles and links cleanly with GCC (UCRT64) |
 | CPU | TCG; xrec (the fast Xenon recompiler) is AArch64-only and is stubbed out |
-| GPU | software renderer by default.  Direct3D 12 backend (`hw/ppc/xenos_d3d12.c`) in progress: `X360_GPU=d3d12` brings up the device, maps guest RAM zero-copy (self-tested at start) and builds the base compute pipelines (resolve, clear, memory writes) from the HLSL port of the shader library (`hw/ppc/xenos_common.hlsl`); draws are not ported yet, so it still renders in software. `X360_D3D12_ADAPTER=n` picks a GPU, `X360_D3D12_DEBUG=1` enables the debug layer |
+| GPU | software renderer by default.  Direct3D 12 backend (`hw/ppc/xenos_d3d12.c`) in progress, `X360_GPU=d3d12`: guest RAM and the EDRAM are shared with the GPU zero-copy; **resolves and clears run on the GPU** (HLSL port of the shader library, `hw/ppc/xenos_common.hlsl`), checked at start against the software resolve (falls back to software on any mismatch); draws are still software. `X360_D3D12_RESOLVE=0` keeps resolves in software, `X360_D3D12_ADAPTER=n` picks a GPU, `X360_D3D12_DEBUG=1` enables the debug layer |
 | Shader compiler | DXC (`dxcompiler.dll` + `dxil.dll`), loaded at run time from `X360_DXC_DIR`, next to the executable, or the newest Windows SDK |
 | vCPU idle wait | `WaitOnAddress` (ms timeouts) instead of `os_sync_wait_on_address` |
 | Controller | `usb-x360pad` device present; host input is a stub (no XInput yet) |

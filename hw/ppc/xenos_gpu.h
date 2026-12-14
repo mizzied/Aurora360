@@ -23,5 +23,7 @@ void xenos_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
                 unsigned nimm, uint32_t index_base, uint32_t index_info);
 uint32_t xenos_tiled_offset(uint32_t x, uint32_t y, uint32_t pitch,
                             uint32_t log_bpb);
+/* the software resolve (EDRAM -> guest RAM, clears), e.g. as a reference */
+void xenos_sw_resolve(XenosGPU *g, int x0, int y0, int x1, int y1);
 
 #endif
