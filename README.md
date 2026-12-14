@@ -2,7 +2,7 @@
 
 <p align="center">
   <b>The Xbox 360 emulator that boots your own console.</b><br>
-  QEMU-360 on Windows, with a Direct3D 12 GPU. By Mizzied.
+  Direct3D 12 GPU. By Mizzied.
 </p>
 
 <p align="center">
