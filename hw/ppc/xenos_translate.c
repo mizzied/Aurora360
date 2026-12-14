@@ -24,6 +24,7 @@ typedef struct Tx {
     bool mx;                    /* writes eM#: memory export */
     unsigned max_reg;           /* highest temporary referenced */
     bool rel;                   /* a temporary is addressed relatively */
+    bool hlsl;                  /* HLSL for xenos_common.hlsl, not MSL */
     XenosShaderInfo *info;
 } Tx;
 
@@ -43,6 +44,15 @@ static int tex_binding(Tx *t, unsigned slot, unsigned filter)
 
 #undef OUT                              /* <windows.h> defines it */
 #define OUT(...) g_string_append_printf(t->s, __VA_ARGS__)
+
+/*
+ * Where the dialects differ: HLSL has no splat constructor (float4(x) needs
+ * four components; a cast splats), no fabs, no casts to void, and its
+ * select() takes the condition first.
+ */
+#define F4 (t->hlsl ? "(float4)(" : "float4(")
+#define FABS (t->hlsl ? "abs(" : "fabs(")
+#define VOID_(x) (t->hlsl ? "" : (x))
 
 static const char comp[] = "xyzw";
 
@@ -91,7 +101,7 @@ static void alu_src(Tx *t, GString *o, const uint32_t *w, int n)
     if (sel) {
         reg_ref(t, b, reg, reg & 0x40);
         if (reg & 0x80) {
-            g_string_prepend(b, "fabs(");
+            g_string_prepend(b, FABS);
             g_string_append(b, ")");
         }
     } else {
@@ -104,7 +114,7 @@ static void alu_src(Tx *t, GString *o, const uint32_t *w, int n)
                             t->pixel ? "true" : "false", reg);
         }
         if (abs_c) {
-            g_string_prepend(b, "fabs(");
+            g_string_prepend(b, FABS);
             g_string_append(b, ")");
         }
     }
@@ -212,7 +222,7 @@ static void emit_alu(Tx *t, const uint32_t *w)
     }
 
     /* vector op */
-    OUT("float4 vr = float4(0.0f);\n");
+    OUT("float4 vr = %s0.0f);\n", F4);
     if (do_vec) {
         for (int n = 1; n <= nops; n++) {
             g_string_truncate(e, 0);
@@ -233,16 +243,16 @@ static void emit_alu(Tx *t, const uint32_t *w)
             OUT("vr = xmin4(s1, s2);\n");
             break;
         case 4:
-            OUT("vr = float4(s1 == s2);\n");
+            OUT("vr = %ss1 == s2);\n", F4);
             break;
         case 5:
-            OUT("vr = float4(s1 > s2);\n");
+            OUT("vr = %ss1 > s2);\n", F4);
             break;
         case 6:
-            OUT("vr = float4(s1 >= s2);\n");
+            OUT("vr = %ss1 >= s2);\n", F4);
             break;
         case 7:
-            OUT("vr = float4(s1 != s2);\n");
+            OUT("vr = %ss1 != s2);\n", F4);
             break;
         case 8:
             OUT("vr = s1 - floor(s1);\n");
@@ -256,47 +266,47 @@ static void emit_alu(Tx *t, const uint32_t *w)
         case 11:
             OUT("vr = xmul4(s1, s2) + s3;\n");
             break;
-        case 12:
-            OUT("vr = select(s3, s2, s1 == 0.0f);\n");
+        case 12: case 13: case 14: {
+            static const char *const cmp[3] = { "==", ">=", ">" };
+            if (t->hlsl) {
+                OUT("vr = select(s1 %s 0.0f, s2, s3);\n", cmp[vop - 12]);
+            } else {
+                OUT("vr = select(s3, s2, s1 %s 0.0f);\n", cmp[vop - 12]);
+            }
             break;
-        case 13:
-            OUT("vr = select(s3, s2, s1 >= 0.0f);\n");
-            break;
-        case 14:
-            OUT("vr = select(s3, s2, s1 > 0.0f);\n");
-            break;
+        }
         case 15:
-            OUT("vr = float4(((xmul(s1.x, s2.x) + xmul(s1.y, s2.y)) + "
-                "xmul(s1.z, s2.z)) + xmul(s1.w, s2.w));\n");
+            OUT("vr = %s((xmul(s1.x, s2.x) + xmul(s1.y, s2.y)) + "
+                "xmul(s1.z, s2.z)) + xmul(s1.w, s2.w));\n", F4);
             break;
         case 16:
-            OUT("vr = float4((xmul(s1.x, s2.x) + xmul(s1.y, s2.y)) + "
-                "xmul(s1.z, s2.z));\n");
+            OUT("vr = %s(xmul(s1.x, s2.x) + xmul(s1.y, s2.y)) + "
+                "xmul(s1.z, s2.z));\n", F4);
             break;
         case 17:
-            OUT("vr = float4((xmul(s1.x, s2.x) + xmul(s1.y, s2.y)) + s3.x);\n");
+            OUT("vr = %s(xmul(s1.x, s2.x) + xmul(s1.y, s2.y)) + s3.x);\n", F4);
             break;
         case 18:
             OUT("vr = xcube(s1);\n");
             break;
         case 19:
-            OUT("vr = float4(xmax4c(s1));\n");
+            OUT("vr = %sxmax4c(s1));\n", F4);
             break;
         case 20: case 21: case 22: case 23: {
             static const char *const cmp[4] = { "== 0.0f", "!= 0.0f", "> 0.0f",
                                                 ">= 0.0f" };
             const char *c = cmp[vop - 20];
             OUT("p = s1.w == 0.0f && s2.w %s;\n", c);
-            OUT("vr = float4((s1.x == 0.0f && s2.x %s) ? 0.0f : s1.x + "
+            OUT("vr = %s(s1.x == 0.0f && s2.x %s) ? 0.0f : s1.x + "
                 "1.0f);\n",
-                c);
+                F4, c);
             break;
         }
         case 24: case 25: case 26: case 27: {
             static const char *const op[4] = { "==", ">", ">=", "!=" };
             t->info->kills |= t->pixel;
-            OUT("{ bool k = any(s1 %s s2); vr = float4(k ? 1.0f : 0.0f);%s }\n",
-                op[vop - 24], t->pixel ? " if (k) { io.killed = true; }" : "");
+            OUT("{ bool k = any(s1 %s s2); vr = %sk ? 1.0f : 0.0f);%s }\n",
+                op[vop - 24], F4, t->pixel ? " if (k) { io.killed = true; }" : "");
             break;
         }
         case 28:
@@ -334,7 +344,7 @@ static void emit_alu(Tx *t, const uint32_t *w)
             unsigned ca = (((swz >> 6) & 3) + 3) & 3;
             unsigned cb = (swz & 3) & 3;
             OUT("float sa = %s%sxconst(st, %s, %u%s%s).%c%s;\n",
-                neg3 ? "-" : "", abs_c ? "fabs(" : "",
+                neg3 ? "-" : "", abs_c ? FABS : "",
                 t->pixel ? "true" : "false", reg3, addressed ? " + " : "",
                 addressed ? (a0rel ? "a0" : "aL") : "", comp[ca],
                 abs_c ? ")" : "");
@@ -348,7 +358,7 @@ static void emit_alu(Tx *t, const uint32_t *w)
             if (sel3) {
                 reg_ref(t, b, reg3, reg3 & 0x40);
                 if (reg3 & 0x80) {
-                    g_string_prepend(b, "fabs(");
+                    g_string_prepend(b, FABS);
                     g_string_append(b, ")");
                 }
             } else {
@@ -361,7 +371,7 @@ static void emit_alu(Tx *t, const uint32_t *w)
                                 addressed ? " + " : "",
                                 addressed ? (a0rel ? "a0" : "aL") : "");
                 if (abs_c) {
-                    g_string_prepend(b, "fabs(");
+                    g_string_prepend(b, FABS);
                     g_string_append(b, ")");
                 }
             }
@@ -546,7 +556,7 @@ static void emit_alu(Tx *t, const uint32_t *w)
             }
         }
     }
-    OUT("(void)vr; (void)sr;\n");
+    OUT("%s", VOID_("(void)vr; (void)sr;\n"));
     if (predicated) {
         OUT("}\n");
     }
@@ -632,7 +642,7 @@ static void emit_fetch(Tx *t, const uint32_t *w)
         }
         emit_fetch_dest(t, dst, dst_rel, dswz, "f");
     } else if (op >= 2 && op <= 5) { /* get border/LOD/gradients/weights */
-        OUT("float4 f = float4(0.0f);\n");
+        OUT("float4 f = %s0.0f);\n", F4);
         emit_fetch_dest(t, dst, dst_rel, w[1] & 0xfff, "f");
     }
     if (predicated) {
@@ -681,7 +691,7 @@ static void scan_textures(Tx *t, unsigned ncf)
 {
     XenosShaderInfo *in = t->info;
     in->ntex = 0;
-    in->hw_tex = t->pixel;
+    in->hw_tex = t->pixel && !t->hlsl;  /* HLSL: memory fetch only, for now */
     for (unsigned c = 0; c < ncf && in->hw_tex; c++) {
         uint32_t d0, d1;
         cf_decode(t->code, c, &d0, &d1);
@@ -831,7 +841,7 @@ static void emit_alloc(Tx *t, uint32_t d1)
     if (t->mx) {
         emit_mx_flush(t);
         if (((d1 >> 9) & 3) == 3) {
-            OUT("mx.ea = float4(0.0f);\n");     /* alloc export */
+            OUT("mx.ea = %s0.0f);\n", F4);     /* alloc export */
         }
     }
 }
@@ -846,7 +856,11 @@ static char *finish(Tx *t)
     unsigned nr = t->rel ? 128 : MAX(t->max_reg + 1, t->pixel ? 16u : 1u);
 
     t->s = g_string_new(NULL);
-    if (t->pixel) {
+    if (t->hlsl) {
+        /* textures are fetched from memory: no host texture arguments */
+        OUT("void guest_main(inout XeIO io, XE_RAM ram,\n"
+            "                StructuredBuffer<uint> st)\n{\n");
+    } else if (t->pixel) {
         OUT("static void guest_main(thread XeIO &io, XE_RAM ram,\n"
             "                       device const uint *st,\n"
             "                       array<texture2d<float>, 16> tex,\n"
@@ -857,20 +871,20 @@ static char *finish(Tx *t)
             "                       device const uint *st)\n{\n");
     }
     if (t->mx) {
-        OUT("XeMx mx;\nmx.ea = float4(0.0f); mx.w = 0u;\n"
-            "for (int i = 0; i < 5; i++) { mx.em[i] = float4(0.0f); }\n");
+        OUT("XeMx mx;\nmx.ea = %s0.0f); mx.w = 0u;\n"
+            "for (int i = 0; i < 5; i++) { mx.em[i] = %s0.0f); }\n", F4, F4);
     }
     OUT("float4 r[%u];\n", nr);
-    OUT("for (int i = 0; i < %u; i++) { r[i] = float4(0.0f); }\n", nr);
+    OUT("for (int i = 0; i < %u; i++) { r[i] = %s0.0f); }\n", nr, F4);
     OUT("float ps = 0.0f; bool p = false; int a0 = 0; int aL = 0;\n");
     OUT("int vfa = 0; uint vfs = 0u;\n");
-    OUT("(void)ps; (void)p; (void)a0; (void)aL; (void)vfa; (void)vfs; "
-        "(void)ram;\n");
+    OUT("%s", VOID_("(void)ps; (void)p; (void)a0; (void)aL; (void)vfa; "
+                    "(void)vfs; (void)ram;\n"));
     if (t->pixel) {
         OUT("{ uint ni = min(((reg(st, 0x2180u) >> 20) & 0xfu) + 1u, 16u);\n");
-        OUT("for (uint i = 0u; i < %uu; i++) { if (i < ni) { r[i] = io.in[i]; "
+        OUT("for (uint i = 0u; i < %uu; i++) { if (i < ni) { r[i] = io.%s[i]; "
             "} } }\n",
-            MIN(nr, 16u));
+            MIN(nr, 16u), t->hlsl ? "in_" : "in");
         /* constant indices only: a dynamic index would spill r[] */
         OUT("if ((reg(st, 0x2180u) >> 18) & 1u) {\n"
             "  uint pg = (reg(st, 0x2181u) >> 8) & 0x7fu;\n"
@@ -885,8 +899,8 @@ static char *finish(Tx *t)
     return g_string_free(t->s, false);
 }
 
-char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
-                          XenosShaderInfo *info)
+static char *translate(const uint32_t *code, unsigned ndwords, bool pixel,
+                       XenosShaderInfo *info, bool hlsl)
 {
     XenosShaderInfo dummy;
     if (info) {
@@ -895,7 +909,7 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
         info->kills = false;
     }
     Tx tx = { .s = g_string_new(NULL), .code = code, .nslots = ndwords / 3,
-              .pixel = pixel, .info = info ? info : &dummy };
+              .pixel = pixel, .hlsl = hlsl, .info = info ? info : &dummy };
     Tx *t = &tx;
     bool complex;
     unsigned ncf = cf_count(code, tx.nslots, &complex);
@@ -1054,4 +1068,16 @@ char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
     emit_mx_flush(t);
     OUT("}\n");
     return finish(t);
+}
+
+char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
+                          XenosShaderInfo *info)
+{
+    return translate(code, ndwords, pixel, info, false);
+}
+
+char *xenos_hlsl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
+                           XenosShaderInfo *info)
+{
+    return translate(code, ndwords, pixel, info, true);
 }

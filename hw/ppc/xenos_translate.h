@@ -29,6 +29,12 @@ typedef struct XenosShaderInfo {
 
 char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
                           XenosShaderInfo *info);
+/*
+ * The same for xenos_common.hlsl (Direct3D 12).  Texture fetches always
+ * read guest memory (info->hw_tex is false).
+ */
+char *xenos_hlsl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
+                           XenosShaderInfo *info);
 
 /* changes whenever the translation of some shader changes (shader caches) */
 #define XENOS_TRANSLATE_VERSION 2

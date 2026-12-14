@@ -15,10 +15,12 @@
  *   raster_order_group             RasterizerOrdered* views
  *
  * Port status: number formats, EDRAM addressing, render target pack and
- * unpack, and the resolve / clear / memory-write kernels (XE_BASE).  Still
- * to port from xenos_common.metal: vertex and texture fetch, texture
- * untiling, primitive assembly, the guest VS / PS entry points with the
- * ROV output merger, and the host render target paths.
+ * unpack, the resolve / clear / memory-write kernels (XE_BASE), vertex
+ * fetch, texture fetch from guest memory, the guest VS kernel (XE_VS),
+ * primitive assembly (XE_ASM) and the guest PS with the ROV output merger
+ * (XE_PS).  Still to port from xenos_common.metal: memory export, host
+ * textures (xe_untile, tfetch_hw), render-backend specialisation
+ * (function constants), and the host render target paths.
  *
  * Semantics follow Xenia (shader_interpreter.cc, the ROV output merger,
  * xenos.cc conversions) and the software renderer in xenos_gpu.c.
@@ -29,12 +31,16 @@
 #define XE_EDRAM_WORDS  2621440u            /* 10 MiB */
 #define XE_RAM_MASK     0x1fffffffu
 
-/* guest RAM as guest shaders see it: writable when they export to memory */
-#if defined(XE_MEMEXPORT) || defined(XE_BASE)
+/*
+ * Guest RAM.  Metal makes it read-only unless the shader exports to memory;
+ * here it is always the one root UAV (u0) the backend binds, so every
+ * pipeline sees the same view of it.
+ */
 #define XE_RAM RWStructuredBuffer<uint>
-#else
-#define XE_RAM StructuredBuffer<uint>
-#endif
+
+/* Metal names the HLSL library lacks (used by translated guest shaders) */
+#define FLT_MAX 3.402823466e+38f
+#define INFINITY asfloat(0x7f800000u)
 
 /* ------------------------------------------------------------------ */
 /* per-draw parameters (layout shared with xenos_d3d12.c)              */
@@ -449,6 +455,1217 @@ uint tex_log_bpb(uint fmt, out bool block)
     }
     return 2u;
 }
+
+/* ------------------------------------------------------------------ */
+/* vertex fetch                                                        */
+
+float vf_norm(int v, uint bits, bool sgn, bool norm, bool nozero)
+{
+    if (!norm) {
+        return float(v);
+    }
+    if (sgn) {
+        if (nozero) {
+            return (float(v) + 0.5f) * 2.0f / float((1u << bits) - 1u);
+        }
+        return max(-1.0f, float(v) / float((1u << (bits - 1u)) - 1u));
+    }
+    return float(uint(v)) / (bits >= 32u ? 4294967295.0f :
+                             float((1u << bits) - 1u));
+}
+
+float vf_comp(uint word, uint off, uint bits, bool sgn, bool norm,
+              bool nozero)
+{
+    int v = sgn ? (int(word << (32u - off - bits)) >> (32u - bits))
+                : int((word >> off) & ((1u << bits) - 1u));
+    return vf_norm(v, bits, sgn, norm, nozero);
+}
+
+/*
+ * One vertex fetch: addr_dw = dword address of the element (fetch constant
+ * address + stride * index + offset), range-checked against the buffer.
+ */
+float4 vfetch(XE_RAM ram, StructuredBuffer<uint> st, uint slot, int addr_dw,
+              uint fmt, bool sgn, bool norm, bool nozero, int exp_adj)
+{
+    uint f0 = reg(st, 0x4800u + slot * 2u);
+    uint f1 = reg(st, 0x4800u + slot * 2u + 1u);
+    uint endian = f1 & 3u;
+    int base = int(f0 >> 2), size = int((f1 >> 2) & 0xffffffu);
+    uint dw[4];
+    for (int i = 0; i < 4; i++) {
+        int a = addr_dw + i;
+#ifdef XE_NO_VFRANGE
+        dw[i] = gswap(ram[uint(a) & 0x07ffffffu], endian);
+#else
+        dw[i] = (a >= base && a < base + size)
+                    ? gswap(ram[uint(a) & 0x07ffffffu], endian) : 0u;
+#endif
+    }
+    float4 o = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    switch (fmt) {
+    case 6u:                                        /* 8_8_8_8 */
+        o = float4(vf_comp(dw[0], 0u, 8u, sgn, norm, nozero),
+                   vf_comp(dw[0], 8u, 8u, sgn, norm, nozero),
+                   vf_comp(dw[0], 16u, 8u, sgn, norm, nozero),
+                   vf_comp(dw[0], 24u, 8u, sgn, norm, nozero));
+        break;
+    case 7u:                                        /* 2_10_10_10 */
+        o = float4(vf_comp(dw[0], 0u, 10u, sgn, norm, nozero),
+                   vf_comp(dw[0], 10u, 10u, sgn, norm, nozero),
+                   vf_comp(dw[0], 20u, 10u, sgn, norm, nozero),
+                   vf_comp(dw[0], 30u, 2u, sgn, norm, nozero));
+        break;
+    case 16u:                                       /* 10_11_11 */
+        o.xyz = float3(vf_comp(dw[0], 0u, 11u, sgn, norm, nozero),
+                       vf_comp(dw[0], 11u, 11u, sgn, norm, nozero),
+                       vf_comp(dw[0], 22u, 10u, sgn, norm, nozero));
+        break;
+    case 17u:                                       /* 11_11_10 */
+        o.xyz = float3(vf_comp(dw[0], 0u, 10u, sgn, norm, nozero),
+                       vf_comp(dw[0], 10u, 11u, sgn, norm, nozero),
+                       vf_comp(dw[0], 21u, 11u, sgn, norm, nozero));
+        break;
+    case 25u:                                       /* 16_16 */
+        o.xy = float2(vf_comp(dw[0], 0u, 16u, sgn, norm, nozero),
+                      vf_comp(dw[0], 16u, 16u, sgn, norm, nozero));
+        break;
+    case 26u:                                       /* 16_16_16_16 */
+        o = float4(vf_comp(dw[0], 0u, 16u, sgn, norm, nozero),
+                   vf_comp(dw[0], 16u, 16u, sgn, norm, nozero),
+                   vf_comp(dw[1], 0u, 16u, sgn, norm, nozero),
+                   vf_comp(dw[1], 16u, 16u, sgn, norm, nozero));
+        break;
+    case 31u:                                       /* 16_16_FLOAT */
+        o.xy = float2(xhalf2f(dw[0] & 0xffffu), xhalf2f(dw[0] >> 16));
+        break;
+    case 32u:                                       /* 16_16_16_16_FLOAT */
+        o = float4(xhalf2f(dw[0] & 0xffffu), xhalf2f(dw[0] >> 16),
+                   xhalf2f(dw[1] & 0xffffu), xhalf2f(dw[1] >> 16));
+        break;
+    case 33u: case 34u: case 35u: {                 /* 32, 32_32, 32 x4 */
+        int n = fmt == 33u ? 1 : fmt == 34u ? 2 : 4;
+        for (int i = 0; i < n; i++) {
+            float v;
+            if (sgn) {
+                v = float(int(dw[i]));
+                if (norm) {
+                    v = nozero ? (v + 0.5f) / 2147483647.5f : v / 2147483647.0f;
+                }
+            } else {
+                v = float(dw[i]);
+                if (norm) {
+                    v /= 4294967295.0f;
+                }
+            }
+            o[i] = v;
+        }
+        break;
+    }
+    case 36u:                                       /* 32_FLOAT */
+        o.x = asfloat(dw[0]);
+        break;
+    case 37u:                                       /* 32_32_FLOAT */
+        o.xy = float2(asfloat(dw[0]), asfloat(dw[1]));
+        break;
+    case 57u:                                       /* 32_32_32_FLOAT */
+        o.xyz = float3(asfloat(dw[0]), asfloat(dw[1]), asfloat(dw[2]));
+        break;
+    case 38u:                                       /* 32_32_32_32_FLOAT */
+        o = float4(asfloat(dw[0]), asfloat(dw[1]), asfloat(dw[2]),
+                   asfloat(dw[3]));
+        break;
+    }
+    if (exp_adj) {
+        o *= ldexp(1.0f, float(exp_adj));
+    }
+    return o;
+}
+
+/* ------------------------------------------------------------------ */
+/* texture fetch (from guest memory; no host textures yet)             */
+
+struct XeTex {
+    uint base, pitch, width, height, fmt, endian, swz, signs;
+    uint clamp_x, clamp_y, mag, min_, integer;
+    uint dim, depth;            /* 1 = 2D, 2 = 3D, 3 = cube; slices/faces */
+    bool tiled;
+    int exp_adj;
+};
+
+XeTex tex_const(StructuredBuffer<uint> st, uint slot)
+{
+    XeTex t;
+    uint f0 = reg(st, 0x4800u + slot * 6u), f1 = reg(st, 0x4801u + slot * 6u);
+    uint f2 = reg(st, 0x4802u + slot * 6u), f3 = reg(st, 0x4803u + slot * 6u);
+    t.tiled = (f0 >> 31) != 0u;
+    t.pitch = ((f0 >> 22) & 0x1ffu) * 32u;
+    t.signs = (f0 >> 2) & 0xffu;
+    t.clamp_x = (f0 >> 10) & 7u;
+    t.clamp_y = (f0 >> 13) & 7u;
+    t.fmt = f1 & 0x3fu;
+    t.endian = (f1 >> 6) & 3u;
+    t.base = f1 & 0xfffff000u;
+    uint f5 = reg(st, 0x4805u + slot * 6u);
+    t.dim = (f5 >> 9) & 3u;
+#ifdef XE_NO_TEX3D
+    t.dim = 1u;
+#endif
+    if (t.dim == 2u) {                              /* 3D: 11/11/10 bits */
+        t.width = (f2 & 0x7ffu) + 1u;
+        t.height = ((f2 >> 11) & 0x7ffu) + 1u;
+        t.depth = ((f2 >> 22) & 0x3ffu) + 1u;
+    } else {
+        t.width = (f2 & 0x1fffu) + 1u;
+        t.height = ((f2 >> 13) & 0x1fffu) + 1u;
+        t.depth = t.dim == 3u ? 6u : 1u;
+    }
+    t.integer = f3 & 1u;
+    t.swz = (f3 >> 1) & 0xfffu;
+    t.exp_adj = int(f3 << 13) >> 26;
+    t.mag = (f3 >> 19) & 3u;
+    t.min_ = (f3 >> 21) & 3u;
+    if (!t.pitch) {
+        t.pitch = (t.width + 31u) & ~31u;
+    }
+    return t;
+}
+
+float3 unpack565(uint c)
+{
+    return float3(float((c >> 11) & 31u) / 31.0f, float((c >> 5) & 63u) / 63.0f,
+                  float(c & 31u) / 31.0f);
+}
+
+float bc4(uint q0, uint q1, uint k)
+{
+    float e0 = float(q0 & 0xffu) / 255.0f, e1 = float((q0 >> 8) & 0xffu) / 255.0f;
+    float fk = float(k);
+    if (e0 > e1) {
+        return k == 0u ? e0 : k == 1u ? e1 :
+               ((8.0f - fk) * e0 + (fk - 1.0f) * e1) / 7.0f;
+    }
+    return k == 0u ? e0 : k == 1u ? e1 : k == 6u ? 0.0f : k == 7u ? 1.0f :
+           ((6.0f - fk) * e0 + (fk - 1.0f) * e1) / 5.0f;
+}
+
+uint bc4_index(uint q0, uint q1, uint x, uint y)
+{
+    uint sh = ((y & 3u) * 4u + (x & 3u)) * 3u + 16u;   /* bits after e0/e1 */
+    uint lo = sh < 32u ? (q0 >> sh) : 0u;
+    uint hi = sh == 0u ? 0u : (sh < 32u ? (q1 << (32u - sh)) : (q1 >> (sh - 32u)));
+    return (lo | hi) & 7u;
+}
+
+/* raw texel (x, y) of the base level, components in format order */
+float4 texel(XE_RAM ram, XeTex t, int x, int y, int z = 0)
+{
+    bool block;
+    uint cf = tex_canon_fmt(t.fmt);
+    uint lb = tex_log_bpb(cf, block);
+    uint bx = block ? uint(x) >> 2 : uint(x), by = block ? uint(y) >> 2 : uint(y);
+    uint bpitch = block ? (t.pitch + 3u) >> 2 : t.pitch;
+    uint a;
+    if (t.dim == 2u) {                  /* 3D: slices interleaved in tiles */
+        uint bh = block ? (t.height + 3u) >> 2 : t.height;
+        uint ap = (bpitch + 31u) & ~31u, ah = (bh + 31u) & ~31u;
+        a = t.base + (t.tiled ? tiled_offset_3d(bx, by, uint(z), ap, ah, lb)
+                              : ((uint(z) * ah + by) * bpitch + bx) << lb);
+    } else {
+        uint idx = t.tiled ? tiled_offset(bx, by, bpitch, lb) : by * bpitch + bx;
+        a = t.base + (idx << lb);
+        if (t.dim == 3u && z > 0) {     /* cube: faces 4 KiB aligned */
+            uint bh = block ? (t.height + 3u) >> 2 : t.height;
+            uint face = ((((bpitch + 31u) & ~31u) * ((bh + 31u) & ~31u) << lb) +
+                         4095u) & ~4095u;
+            a += uint(z) * face;
+        }
+    }
+    float4 o = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    uint e = t.endian;
+
+    switch (cf) {
+    case 22u:                                       /* 24_8: resolved depth */
+        o.x = float(rd32(ram, a, e) >> 8) / 16777215.0f;
+        break;
+    case 23u:                                       /* 24_8_FLOAT (20e4) */
+        o.x = f20e4_to_f32(rd32(ram, a, e) >> 8);
+        break;
+    case 16u: {                                     /* 10_11_11 */
+        uint v = rd32(ram, a, e);
+        o.xyz = float3(float(v & 0x7ffu) / 2047.0f,
+                       float((v >> 11) & 0x7ffu) / 2047.0f,
+                       float(v >> 22) / 1023.0f);
+        break;
+    }
+    case 17u: {                                     /* 11_11_10 */
+        uint v = rd32(ram, a, e);
+        o.xyz = float3(float(v & 0x3ffu) / 1023.0f,
+                       float((v >> 10) & 0x7ffu) / 2047.0f,
+                       float(v >> 21) / 2047.0f);
+        break;
+    }
+    case 58u: {                                     /* DXT3A: 4-bit values */
+        uint aw = rd32(ram, a + ((uint(y) & 3u) >= 2u ? 4u : 0u), e);
+        o.x = float((aw >> (((uint(y) & 1u) * 4u + (uint(x) & 3u)) * 4u)) & 15u) / 15.0f;
+        break;
+    }
+    case 59u: {                                     /* DXT5A: one BC4 block */
+        uint q0 = rd32(ram, a, e), q1 = rd32(ram, a + 4u, e);
+        o.x = bc4(q0, q1, bc4_index(q0, q1, uint(x), uint(y)));
+        break;
+    }
+    case 60u: {                                     /* CTX1: 2-channel, 8:8 ends */
+        uint w0 = rd32(ram, a, e), w1 = rd32(ram, a + 4u, e);
+        float2 p0 = float2(float(w0 & 0xffu), float((w0 >> 8) & 0xffu)) / 255.0f;
+        float2 p1 = float2(float((w0 >> 16) & 0xffu), float(w0 >> 24)) / 255.0f;
+        uint sel = (w1 >> (((uint(y) & 3u) * 4u + (uint(x) & 3u)) * 2u)) & 3u;
+        o.xy = sel == 0u ? p0 : sel == 1u ? p1 :
+               sel == 2u ? (2.0f * p0 + p1) / 3.0f : (p0 + 2.0f * p1) / 3.0f;
+        break;
+    }
+    case 6u: case 14u: {                            /* 8_8_8_8 */
+        uint v = rd32(ram, a, e);
+        o = float4(float(v & 0xffu), float((v >> 8) & 0xffu),
+                   float((v >> 16) & 0xffu), float(v >> 24)) / 255.0f;
+        break;
+    }
+    case 2u: case 8u: case 9u: {                    /* 8 */
+        uint v = rd32(ram, a & ~3u, e);
+        o.x = float((v >> ((a & 3u) * 8u)) & 0xffu) / 255.0f;
+        break;
+    }
+    case 3u: case 4u: case 5u: case 10u: case 15u: case 13u: case 24u:
+    case 30u: case 11u: {
+        uint v = rd32(ram, a & ~3u, e);
+        uint h = (v >> ((a & 2u) * 8u)) & 0xffffu;
+        switch (cf) {
+        case 10u:
+            o.xy = float2(float(h & 0xffu), float(h >> 8)) / 255.0f;
+            break;
+        case 4u:                                    /* 5_6_5 */
+            o.xyz = float3(float(h & 31u) / 31.0f, float((h >> 5) & 63u) / 63.0f,
+                           float(h >> 11) / 31.0f);
+            break;
+        case 3u:                                    /* 1_5_5_5 */
+            o = float4(float(h & 31u) / 31.0f, float((h >> 5) & 31u) / 31.0f,
+                       float((h >> 10) & 31u) / 31.0f, float(h >> 15));
+            break;
+        case 15u:                                   /* 4_4_4_4 */
+            o = float4(float(h & 15u), float((h >> 4) & 15u),
+                       float((h >> 8) & 15u), float(h >> 12)) / 15.0f;
+            break;
+        case 24u:
+            o.x = float(h) / 65535.0f;
+            break;
+        case 30u:
+            o.x = xhalf2f(h);
+            break;
+        default:                                    /* 6_5_5 */
+            o.xyz = float3(float(h & 31u) / 31.0f, float((h >> 5) & 31u) / 31.0f,
+                           float((h >> 10) & 63u) / 63.0f);
+        }
+        break;
+    }
+    case 7u: {                                      /* 2_10_10_10 */
+        uint v = rd32(ram, a, e);
+        o = float4(float(v & 0x3ffu) / 1023.0f, float((v >> 10) & 0x3ffu) / 1023.0f,
+                   float((v >> 20) & 0x3ffu) / 1023.0f, float(v >> 30) / 3.0f);
+        break;
+    }
+    case 25u: {                                     /* 16_16 */
+        uint v = rd32(ram, a, e);
+        o.xy = float2(float(v & 0xffffu), float(v >> 16)) / 65535.0f;
+        break;
+    }
+    case 26u: {                                     /* 16_16_16_16 */
+        uint v0 = rd32(ram, a, e), v1 = rd32(ram, a + 4u, e);
+        o = float4(float(v0 & 0xffffu), float(v0 >> 16), float(v1 & 0xffffu),
+                   float(v1 >> 16)) / 65535.0f;
+        break;
+    }
+    case 31u: {
+        uint v = rd32(ram, a, e);
+        o.xy = float2(xhalf2f(v & 0xffffu), xhalf2f(v >> 16));
+        break;
+    }
+    case 32u: {
+        uint v0 = rd32(ram, a, e), v1 = rd32(ram, a + 4u, e);
+        o = float4(xhalf2f(v0 & 0xffffu), xhalf2f(v0 >> 16), xhalf2f(v1 & 0xffffu),
+                   xhalf2f(v1 >> 16));
+        break;
+    }
+    case 33u:
+        o.x = float(rd32(ram, a, e)) / 4294967295.0f;
+        break;
+    case 36u:
+        o.x = asfloat(rd32(ram, a, e));
+        break;
+    case 37u:
+        o.xy = float2(asfloat(rd32(ram, a, e)), asfloat(rd32(ram, a + 4u, e)));
+        break;
+    case 38u:
+        o = float4(asfloat(rd32(ram, a, e)), asfloat(rd32(ram, a + 4u, e)),
+                   asfloat(rd32(ram, a + 8u, e)), asfloat(rd32(ram, a + 12u, e)));
+        break;
+    case 18u: case 19u: case 20u: {                 /* DXT1, DXT2/3, DXT4/5 */
+        uint cb = a + (cf == 18u ? 0u : 8u);
+        uint w0 = rd32(ram, cb, e), w1 = rd32(ram, cb + 4u, e);
+        uint c0 = w0 & 0xffffu, c1 = w0 >> 16;
+        uint sel = (w1 >> (((uint(y) & 3u) * 4u + (uint(x) & 3u)) * 2u)) & 3u;
+        float3 p0 = unpack565(c0), p1 = unpack565(c1);
+        if (c0 > c1 || cf != 18u) {
+            o.xyz = sel == 0u ? p0 : sel == 1u ? p1 :
+                    sel == 2u ? (2.0f * p0 + p1) / 3.0f : (p0 + 2.0f * p1) / 3.0f;
+        } else {
+            o.xyz = sel == 0u ? p0 : sel == 1u ? p1 :
+                    sel == 2u ? (p0 + p1) / 2.0f : (float3)0.0f;
+        }
+        o.w = (cf == 18u && c0 <= c1 && sel == 3u) ? 0.0f : 1.0f;
+        if (cf == 19u) {
+            uint aw = rd32(ram, a + ((uint(y) & 3u) >= 2u ? 4u : 0u), e);
+            o.w = float((aw >> (((uint(y) & 1u) * 4u + (uint(x) & 3u)) * 4u)) & 15u) / 15.0f;
+        } else if (cf == 20u) {
+            uint q0 = rd32(ram, a, e), q1 = rd32(ram, a + 4u, e);
+            o.w = bc4(q0, q1, bc4_index(q0, q1, uint(x), uint(y)));
+        }
+        break;
+    }
+    case 49u: {                                     /* DXN (2x BC4) */
+        for (uint ch = 0u; ch < 2u; ch++) {
+            uint q0 = rd32(ram, a + ch * 8u, e), q1 = rd32(ram, a + ch * 8u + 4u, e);
+            o[ch] = bc4(q0, q1, bc4_index(q0, q1, uint(x), uint(y)));
+        }
+        o.zw = float2(0.0f, 1.0f);
+        break;
+    }
+    default:
+        o = float4(1.0f, 0.0f, 1.0f, 1.0f);
+    }
+    return o;
+}
+
+int wrap_coord(int v, int size, uint mode)
+{
+    switch (mode) {
+    case 0u: {                                      /* wrap */
+        int m = v % size;
+        return m < 0 ? m + size : m;
+    }
+    case 1u: {                                      /* mirror */
+        int p = size * 2, m = v % p;
+        if (m < 0) {
+            m += p;
+        }
+        return m >= size ? p - 1 - m : m;
+    }
+    case 4u: {                                      /* mirror once */
+        int m = v < 0 ? -1 - v : v;
+        return min(m, size - 1);
+    }
+    }
+    return clamp(v, 0, size - 1);                   /* clamp variants */
+}
+
+/* bits per component of a texture format (for signed reinterpretation) */
+uint4 tex_bits(uint fmt)
+{
+    switch (fmt) {
+    case 2u: case 8u: case 9u: case 6u: case 14u: case 10u: return (uint4)8u;
+    case 7u: return uint4(10u, 10u, 10u, 2u);
+    case 24u: case 25u: case 26u: return (uint4)16u;
+    case 4u: return uint4(5u, 6u, 5u, 0u);
+    case 3u: return uint4(5u, 5u, 5u, 1u);
+    case 15u: return (uint4)4u;
+    }
+    return (uint4)0u;                               /* float/compressed */
+}
+
+/* per-component sign and swizzle (fetch constant), then exp adjust */
+float4 tex_finish(XeTex t, float4 c)
+{
+    uint4 bits = tex_bits(t.fmt);
+    for (uint i = 0u; i < 4u; i++) {
+        uint sg = (t.signs >> (i * 2u)) & 3u;
+        uint b = bits[i];
+        if (sg == 1u && b > 1u) {                   /* signed */
+            float full = float((1u << b) - 1u);
+            int raw = int(floor(c[i] * full + 0.5f));
+            if (raw >= int(1u << (b - 1u))) {
+                raw -= int(1u << b);
+            }
+            c[i] = max(float(raw) / float((1u << (b - 1u)) - 1u), -1.0f);
+        } else if (sg == 2u) {                      /* unsigned biased */
+            c[i] = c[i] * 2.0f - 1.0f;
+        } else if (sg == 3u) {                      /* gamma */
+            c[i] = pwl_to_linear(c[i]);
+        }
+    }
+    float4 r;
+    for (uint j = 0u; j < 4u; j++) {
+        uint sw = (t.swz >> (j * 3u)) & 7u;
+        r[j] = sw < 4u ? c[sw] : sw == 4u ? 0.0f : 1.0f;
+    }
+    if (t.exp_adj) {
+        r *= ldexp(1.0f, float(t.exp_adj));
+    }
+    return r;
+}
+
+float4 tfetch(XE_RAM ram, StructuredBuffer<uint> st, uint slot, float2 uv,
+              bool denorm, uint filter, int offx, int offy)
+{
+    XeTex t = tex_const(st, slot);
+    if (filter == 3u) {
+        filter = t.mag;
+    }
+    float fx = denorm ? uv.x : uv.x * float(t.width);
+    float fy = denorm ? uv.y : uv.y * float(t.height);
+    fx += float(offx) * 0.5f;
+    fy += float(offy) * 0.5f;
+    int w = int(t.width), h = int(t.height);
+    float4 c;
+    if (filter == 1u) {                             /* bilinear */
+        float x0 = fx - 0.5f, y0 = fy - 0.5f;
+        float flx = floor(x0), fly = floor(y0);
+        int ix = int(flx), iy = int(fly);
+        float ax = x0 - flx, ay = y0 - fly;
+        int xa = wrap_coord(ix, w, t.clamp_x), xb = wrap_coord(ix + 1, w, t.clamp_x);
+        int ya = wrap_coord(iy, h, t.clamp_y), yb = wrap_coord(iy + 1, h, t.clamp_y);
+        float4 t00 = texel(ram, t, xa, ya), t10 = texel(ram, t, xb, ya);
+        float4 t01 = texel(ram, t, xa, yb), t11 = texel(ram, t, xb, yb);
+        c = lerp(lerp(t00, t10, ax), lerp(t01, t11, ax), ay);
+    } else {
+        c = texel(ram, t, wrap_coord(int(floor(fx)), w, t.clamp_x),
+                  wrap_coord(int(floor(fy)), h, t.clamp_y));
+    }
+    return tex_finish(t, c);
+}
+
+/* ------------------------------------------------------------------ */
+/* shader ALU helpers (Direct3D 9 / Xenos semantics, see Xenia)        */
+
+float xmul(float a, float b)
+{
+    return (a != 0.0f && b != 0.0f) ? a * b : 0.0f;
+}
+
+float4 xmul4(float4 a, float4 b)
+{
+    return float4(xmul(a.x, b.x), xmul(a.y, b.y), xmul(a.z, b.z), xmul(a.w, b.w));
+}
+
+float4 xmax4(float4 a, float4 b) { return select(a >= b, a, b); }
+float4 xmin4(float4 a, float4 b) { return select(a < b, a, b); }
+float xmax(float a, float b) { return a >= b ? a : b; }
+float xmin(float a, float b) { return a < b ? a : b; }
+
+float clampmax(float v, float pos, float neg)
+{
+    return v == INFINITY ? pos : v == -INFINITY ? neg : v;
+}
+
+float4 xcube(float4 a)
+{
+    float x = a.z, y = a.w, z = a.x;
+    float ax = abs(x), ay = abs(y), az = abs(z);
+    float4 r;
+    if (az >= ax && az >= ay) {
+        r = float4(-y, z < 0.0f ? -x : x, z, z < 0.0f ? 5.0f : 4.0f);
+    } else if (ay >= ax) {
+        r = float4(y < 0.0f ? -z : z, x, y, y < 0.0f ? 3.0f : 2.0f);
+    } else {
+        r = float4(-y, x < 0.0f ? z : -z, x, x < 0.0f ? 1.0f : 0.0f);
+    }
+    r.z *= 2.0f;
+    return r;
+}
+
+float xmax4c(float4 a)
+{
+    if (a.x >= a.y && a.x >= a.z && a.x >= a.w) {
+        return a.x;
+    }
+    if (a.y >= a.z && a.y >= a.w) {
+        return a.y;
+    }
+    return a.z >= a.w ? a.z : a.w;
+}
+
+int xmova(float v, bool round_)
+{
+    v = isnan(v) ? -256.0f : clamp(v, -256.0f, 255.0f);
+    return int(floor(v + (round_ ? 0.5f : 0.0f)));
+}
+
+/* guest shader interface */
+struct XeIO {
+    float4 in_[16];     /* PS: interpolators (Metal: in) */
+    float4 o[16];       /* VS: interpolators, PS: colours 0-3 */
+    float4 pos;         /* VS export 62 */
+    float4 misc;        /* VS export 63 (point size, edge flag, kill) */
+    float depth;        /* PS export 61 */
+    uint written;       /* exports written (bit n = export n, 16 = depth) */
+    bool killed;
+    uint vindex;
+    float2 ppos;        /* PS: pixel position for param gen */
+    bool front;
+};
+
+float4 xconst(StructuredBuffer<uint> st, bool pixel, int idx)
+{
+    uint cr = reg(st, pixel ? 0x2308u : 0x2307u);  /* SQ_PS/VS_CONST */
+    uint base = cr & 0x1ffu, size = (cr >> 12) & 0x1ffu;
+    if (idx < 0 || uint(idx) > size || base + uint(idx) >= 512u) {
+        return (float4)0.0f;
+    }
+    uint r = 0x4000u + (base + uint(idx)) * 4u;
+    return float4(regf(st, r), regf(st, r + 1u), regf(st, r + 2u), regf(st, r + 3u));
+}
+
+bool xbool(StructuredBuffer<uint> st, uint i)
+{
+    return ((reg(st, 0x4900u + (i >> 5)) >> (i & 31u)) & 1u) != 0u;
+}
+
+/* ------------------------------------------------------------------ */
+/* draws: one root signature for the VS kernel, primitive assembly and  */
+/* the pixel shader                                                    */
+
+#if defined(XE_VS) || defined(XE_PS) || defined(XE_ASM)
+/*
+ *   b0  XeDraw (root constants)           u0  guest RAM
+ *   u1  EDRAM (a ROV in the pixel shader)  t0  register snapshot (st)
+ *   u2  post-VS vertices (float4s)        t1  immediate indices, corners
+ */
+#define XE_DRAW_RS \
+    "RootConstants(num32BitConstants=13, b0), UAV(u0), UAV(u1), SRV(t0), " \
+    "UAV(u2), SRV(t1)"
+
+ConstantBuffer<XeDraw> g_draw : register(b0);
+RWStructuredBuffer<uint> g_ram : register(u0);
+#ifdef XE_PS
+RasterizerOrderedStructuredBuffer<uint> g_edram : register(u1);
+#endif
+StructuredBuffer<uint> g_st : register(t0);
+RWStructuredBuffer<float4> g_pv : register(u2);
+StructuredBuffer<uint> g_imm : register(t1);
+
+/* interpolated vertex: Metal's XeV2F */
+struct XeV2F {
+    float4 pos : SV_Position;
+    float4 v[16] : TEXCOORD0;
+    nointerpolation float face : XEFACE;    /* 1 = front facing */
+};
+#endif
+
+/* ------------------------------------------------------------------ */
+/* vertex shader stage (compute)                                       */
+
+#ifdef XE_VS
+void guest_main(inout XeIO io, XE_RAM ram, StructuredBuffer<uint> st);
+
+[RootSignature(XE_DRAW_RS)]
+[numthreads(64, 1, 1)]
+void xe_vs(uint tid : SV_DispatchThreadID)
+{
+    if (tid >= g_draw.count) {
+        return;
+    }
+    uint idx;
+    if (g_draw.index_mode == 2u) {
+        idx = tid;
+    } else if (g_draw.index_mode == 1u) {
+        uint w = g_imm[g_draw.index_base + (g_draw.index32 ? tid : tid >> 1)];
+        idx = g_draw.index32 ? w : ((w >> ((tid & 1u) * 16u)) & 0xffffu);
+    } else if (g_draw.index32) {
+        idx = rd32(g_ram, g_draw.index_base + tid * 4u, g_draw.index_endian);
+    } else {
+        /*
+         * The half-word is picked from the byte address, not from tid:
+         * index buffers often start 2 bytes into a word.
+         */
+        uint e = g_draw.index_endian;
+        uint a = g_draw.index_base + tid * 2u;
+        uint hi = (a >> 1) & 1u;
+        uint raw = g_ram[(a & XE_RAM_MASK) >> 2];
+        if (e == 1u || e == 2u) {
+            uint be = gswap(raw, 2u);
+            idx = hi ? (be & 0xffffu) : (be >> 16);
+        } else {
+            uint v = gswap(raw, e);
+            idx = (v >> (hi * 16u)) & 0xffffu;
+        }
+    }
+    idx = (idx + reg(g_st, 0x2102u)) & 0xffffffu;   /* VGT_INDX_OFFSET */
+#ifdef XE_VTX_CLAMP
+    idx = clamp(idx, reg(g_st, 0x2101u) & 0xffffffu, reg(g_st, 0x2100u) & 0xffffffu);
+#endif
+
+    XeIO io;
+    for (int i = 0; i < 16; i++) {
+        io.in_[i] = (float4)0.0f;
+        io.o[i] = (float4)0.0f;
+    }
+    io.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    io.misc = (float4)0.0f;
+    io.depth = 0.0f;
+    io.written = 0u;
+    io.killed = false;
+    io.vindex = idx;
+    io.ppos = (float2)0.0f;
+    io.front = true;
+    guest_main(io, g_ram, g_st);
+
+    /* PA_CL_VTE_CNTL viewport transform (as xenos_gpu.c run_vs) */
+    float4 p = io.pos;
+    uint vte = reg(g_st, 0x2206u);
+    bool xy_div = !((vte >> 8) & 1u), z_div = !((vte >> 9) & 1u);
+    /* vtx_w0_fmt: 1 = the shader exported W, 0 = it exported 1/W (Xenia) */
+    bool w_not_recip = ((vte >> 10) & 1u) != 0u;
+    float W = w_not_recip ? p.w : (p.w != 0.0f ? 1.0f / p.w : 1.0f);
+    float rw = W != 0.0f ? 1.0f / W : 1.0f;
+    float x = p.x, y = p.y, z = p.z;
+    if (xy_div) { x *= rw; y *= rw; }
+    if (z_div) { z *= rw; }
+    if (vte & 1u) x *= regf(g_st, 0x210fu);
+    if (vte & 2u) x += regf(g_st, 0x2110u);
+    if (vte & 4u) y *= regf(g_st, 0x2111u);
+    if (vte & 8u) y += regf(g_st, 0x2112u);
+    if (vte & 16u) z *= regf(g_st, 0x2113u);
+    if (vte & 32u) z += regf(g_st, 0x2114u);
+    /*
+     * The clipper gets clip-space z without a divide/multiply round trip:
+     * z_clip = z_raw * zscale + zoffset * W.
+     */
+    float zclip;
+    if (z_div) {
+        zclip = p.z * ((vte & 16u) ? regf(g_st, 0x2113u) : 1.0f) +
+                ((vte & 32u) ? regf(g_st, 0x2114u) * W : 0.0f);
+    } else {
+        zclip = z * W;
+    }
+    uint o = g_draw.vtx_base + tid * g_draw.stride;
+    g_pv[o] = float4(x, y, zclip, W);
+    for (uint k = 0u; k < g_draw.ninterp; k++) {
+        g_pv[o + 1u + k] = io.o[k];
+    }
+}
+#endif
+
+/* ------------------------------------------------------------------ */
+/* primitive assembly + rasterisation setup (vertex shader)            */
+
+#ifdef XE_ASM
+[RootSignature(XE_DRAW_RS)]
+XeV2F xe_asm_vs(uint vid : SV_VertexID)
+{
+    uint t = vid / 3u, k = vid % 3u;
+    uint i[3];
+    bool rect_d = false;                /* corner 2 is the computed corner */
+    uint vb = g_draw.vtx_base, s = g_draw.stride;
+    switch (g_draw.prim) {
+    case 0x40u:                         /* explicit corners (primitive restart) */
+        i[0] = g_imm[g_draw.corner_base + t * 3u];
+        i[1] = g_imm[g_draw.corner_base + t * 3u + 1u];
+        i[2] = g_imm[g_draw.corner_base + t * 3u + 2u];
+        break;
+    case 5u:                            /* fan */
+        i[0] = 0u; i[1] = t + 1u; i[2] = t + 2u;
+        break;
+    case 6u:                            /* strip */
+        if (t & 1u) {
+            i[0] = t + 1u; i[1] = t; i[2] = t + 2u;
+        } else {
+            i[0] = t; i[1] = t + 1u; i[2] = t + 2u;
+        }
+        break;
+    case 8u: {                          /* rectangle list */
+        /*
+         * The fourth corner mirrors the right-angle vertex c across the
+         * diagonal ab (the longest edge), whatever order the three corners
+         * come in (Xenia's rectangle geometry shader).
+         */
+        uint rr = t >> 1, b0 = rr * 3u;
+        float2 q0 = g_pv[vb + b0 * s].xy;
+        float2 q1 = g_pv[vb + (b0 + 1u) * s].xy;
+        float2 q2 = g_pv[vb + (b0 + 2u) * s].xy;
+        float l12 = dot(q1 - q2, q1 - q2), l20 = dot(q2 - q0, q2 - q0);
+        float l01 = dot(q0 - q1, q0 - q1);
+        uint c, a, b;
+        if (l12 >= l20 && l12 >= l01) {
+            c = 0u; a = 1u; b = 2u;
+        } else if (l20 >= l01) {
+            c = 1u; a = 2u; b = 0u;
+        } else {
+            c = 2u; a = 0u; b = 1u;
+        }
+        if (t & 1u) {                   /* (b, a, D = a + b - c) */
+            i[0] = b0 + b; i[1] = b0 + a; i[2] = b0 + c;
+            rect_d = true;
+        } else {
+            i[0] = b0 + c; i[1] = b0 + a; i[2] = b0 + b;
+        }
+        break;
+    }
+    case 13u: {                         /* quad list */
+        uint q = t >> 1;
+        if (t & 1u) {
+            i[0] = q * 4u; i[1] = q * 4u + 2u; i[2] = q * 4u + 3u;
+        } else {
+            i[0] = q * 4u; i[1] = q * 4u + 1u; i[2] = q * 4u + 2u;
+        }
+        break;
+    }
+    default:                            /* triangle list */
+        i[0] = t * 3u; i[1] = t * 3u + 1u; i[2] = t * 3u + 2u;
+    }
+    float4 p[3];
+    p[0] = g_pv[vb + i[0] * s];
+    p[1] = g_pv[vb + i[1] * s];
+    p[2] = g_pv[vb + i[2] * s];
+    if (rect_d) {                       /* D = v1 + v2 - v0 */
+        p[2] = p[0] + p[1] - p[2];
+    }
+
+    /* culling in screen space (y down), like the software rasteriser */
+    float area = (p[1].x - p[0].x) * (p[2].y - p[0].y) -
+                 (p[1].y - p[0].y) * (p[2].x - p[0].x);
+    uint mode = reg(g_st, 0x2205u);     /* PA_SU_SC_MODE_CNTL */
+    bool ccw_front = !((mode >> 2) & 1u);
+    bool front = ccw_front ? area < 0.0f : area > 0.0f;
+    bool all_w_pos = p[0].w > 0.0f && p[1].w > 0.0f && p[2].w > 0.0f;
+    bool cull = (all_w_pos && (area == 0.0f || !isfinite(area))) ||
+                (all_w_pos && ((front && (mode & 1u)) || (!front && (mode & 2u))));
+
+    float4 me = p[k];
+    /* window offset (EDRAM space) and pixel centre */
+    float ox = 0.0f, oy = 0.0f;
+    if ((mode >> 16) & 1u) {
+        uint woff = reg(g_st, 0x2080u);
+        ox = float(int(woff << 17) >> 17);
+        oy = float(int(woff << 1) >> 17);
+    }
+    float pc = (reg(g_st, 0x2302u) & 1u) ? 0.5f : 0.0f;
+    float sx = me.x + ox + 0.5f - pc, sy = me.y + oy + 0.5f - pc;
+    float W = me.w;
+    XeV2F vout;
+    vout.face = front ? 1.0f : 0.0f;
+    if (cull || !isfinite(W) || W == 0.0f) {
+        vout.pos = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    } else {
+        vout.pos = float4((sx * (2.0f / float(g_draw.rt_w)) - 1.0f) * W,
+                          (1.0f - sy * (2.0f / float(g_draw.rt_h))) * W, me.z, W);
+    }
+    bool rd = rect_d && k == 2u;
+    uint v = i[k];
+    for (uint a = 0u; a < 16u; a++) {
+        float4 val = (float4)0.0f;
+        if (a < g_draw.ninterp) {
+            val = rd ? g_pv[vb + i[0] * s + 1u + a] + g_pv[vb + i[1] * s + 1u + a] -
+                       g_pv[vb + i[2] * s + 1u + a]
+                     : g_pv[vb + v * s + 1u + a];
+        }
+        vout.v[a] = val;
+    }
+    return vout;
+}
+#endif
+
+/* ------------------------------------------------------------------ */
+/* pixel shader stage + render backend (ROV)                           */
+
+bool xcmp(uint fn, uint a, uint b)
+{
+    switch (fn & 7u) {
+    case 0u: return false;
+    case 1u: return a < b;
+    case 2u: return a == b;
+    case 3u: return a <= b;
+    case 4u: return a > b;
+    case 5u: return a != b;
+    case 6u: return a >= b;
+    }
+    return true;
+}
+
+bool xcmpf(uint fn, float a, float b)
+{
+    switch (fn & 7u) {
+    case 0u: return false;
+    case 1u: return a < b;
+    case 2u: return a == b;
+    case 3u: return a <= b;
+    case 4u: return a > b;
+    case 5u: return a != b;
+    case 6u: return a >= b;
+    }
+    return true;
+}
+
+uint stencil_op(uint op, uint v, uint ref)
+{
+    switch (op & 7u) {
+    case 1u: return 0u;
+    case 2u: return ref;
+    case 3u: return min(v + 1u, 255u);
+    case 4u: return v ? v - 1u : 0u;
+    case 5u: return ~v & 0xffu;
+    case 6u: return (v + 1u) & 0xffu;
+    case 7u: return (v - 1u) & 0xffu;
+    }
+    return v;
+}
+
+float blend_factor(uint f, float4 s, float4 dst, float4 k, uint i)
+{
+    switch (f) {
+    case 0u: return 0.0f;
+    case 1u: return 1.0f;
+    case 4u: return s[i];
+    case 5u: return 1.0f - s[i];
+    case 6u: return s.w;
+    case 7u: return 1.0f - s.w;
+    case 8u: return dst[i];
+    case 9u: return 1.0f - dst[i];
+    case 10u: return dst.w;
+    case 11u: return 1.0f - dst.w;
+    case 12u: return k[i];
+    case 13u: return 1.0f - k[i];
+    case 14u: return k.w;
+    case 15u: return 1.0f - k.w;
+    case 16u: return i == 3u ? 1.0f : min(s.w, 1.0f - dst.w);
+    }
+    return 1.0f;
+}
+
+float4 do_blend(uint bc, float4 s, float4 dst, float4 k)
+{
+    float4 res;
+    for (uint i = 0u; i < 4u; i++) {
+        uint fs = i < 3u ? (bc & 0x1fu) : ((bc >> 16) & 0x1fu);
+        uint op = i < 3u ? ((bc >> 5) & 7u) : ((bc >> 21) & 7u);
+        uint fd = i < 3u ? ((bc >> 8) & 0x1fu) : ((bc >> 24) & 0x1fu);
+        float a = xmul(s[i], blend_factor(fs, s, dst, k, i));
+        float b = xmul(dst[i], blend_factor(fd, s, dst, k, i));
+        switch (op) {
+        case 1u: res[i] = a - b; break;
+        case 2u: res[i] = min(s[i], dst[i]); break;
+        case 3u: res[i] = max(s[i], dst[i]); break;
+        case 4u: res[i] = b - a; break;
+        default: res[i] = a + b; break;
+        }
+    }
+    return res;
+}
+
+/*
+ * True when blending leaves every written channel equal to the destination
+ * whatever it holds (source term zero, destination factor one, add or
+ * reverse-subtract).  Only factors that do not depend on dst are judged.
+ */
+bool blend_factor_known(uint f)
+{
+    return f <= 7u || (f >= 12u && f <= 15u);
+}
+
+bool blend_is_noop(uint bc, float4 s, float4 k, uint mask)
+{
+    for (uint i = 0u; i < 4u; i++) {
+        if (!((mask >> i) & 1u)) {
+            continue;
+        }
+        uint fs = i < 3u ? (bc & 0x1fu) : ((bc >> 16) & 0x1fu);
+        uint op = i < 3u ? ((bc >> 5) & 7u) : ((bc >> 21) & 7u);
+        uint fd = i < 3u ? ((bc >> 8) & 0x1fu) : ((bc >> 24) & 0x1fu);
+        if (!blend_factor_known(fs) || !blend_factor_known(fd) ||
+            (op != 0u && op != 4u)) {
+            return false;
+        }
+        float4 z = (float4)0.0f;
+        if (xmul(s[i], blend_factor(fs, s, z, k, i)) != 0.0f ||
+            blend_factor(fd, s, z, k, i) != 1.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* the blend result does not depend on the destination at all */
+bool blend_is_replace(uint bc, float4 s, float4 k)
+{
+    for (uint i = 0u; i < 4u; i++) {
+        uint fs = i < 3u ? (bc & 0x1fu) : ((bc >> 16) & 0x1fu);
+        uint op = i < 3u ? ((bc >> 5) & 7u) : ((bc >> 21) & 7u);
+        uint fd = i < 3u ? ((bc >> 8) & 0x1fu) : ((bc >> 24) & 0x1fu);
+        if (!blend_factor_known(fs) || !blend_factor_known(fd) ||
+            (op != 0u && op != 1u)) {
+            return false;
+        }
+        if (blend_factor(fd, s, (float4)0.0f, k, i) != 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* guest sample s of a pixel -> sample position (1/16 px) */
+static const float2 xe_pos2[2] = { float2(-4.0f, 4.0f), float2(4.0f, -4.0f) };
+static const float2 xe_pos4[4] = { float2(-2.0f, -2.0f), float2(2.0f, 2.0f),
+                                   float2(-6.0f, 6.0f), float2(6.0f, -6.0f) };
+
+#ifdef XE_PS
+/*
+ * Metal specialises the render-backend registers into the pipeline
+ * (function constants); this port reads them from the snapshot for now.
+ */
+uint rbreg(StructuredBuffer<uint> st, uint r)
+{
+    return reg(st, r);
+}
+
+void guest_main(inout XeIO io, XE_RAM ram, StructuredBuffer<uint> st);
+
+#define ED_LD(a) (g_edram[(a)])
+#define ED_ST(a, v) (g_edram[(a)] = (v))
+
+[RootSignature(XE_DRAW_RS)]
+void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
+{
+    float zc = vin.pos.z;
+    float dzdx = ddx(zc), dzdy = ddy(zc);
+    bool front = vin.face > 0.5f;
+
+    XeIO io;
+    for (int i = 0; i < 16; i++) {
+        io.in_[i] = vin.v[i];
+        io.o[i] = (float4)0.0f;
+    }
+    io.pos = (float4)0.0f;
+    io.misc = (float4)0.0f;
+    io.depth = zc;
+    io.written = 0u;
+    io.killed = false;
+    io.vindex = 0u;
+    io.front = front;
+    {
+        /* param gen position: pixel position in the guest's convention */
+        float pc = (reg(g_st, 0x2302u) & 1u) ? 0.5f : 0.0f;
+        io.ppos = floor(vin.pos.xy) + pc;
+    }
+#if !defined(XE_NO_EARLYZ) && !defined(XE_PS_ZEXPORT)
+    /*
+     * Early depth reject: with depth testing on, stencil off and no depth
+     * export, a fragment whose covered samples all fail the depth test
+     * changes nothing, so skip the guest shader for it.  (Texture fetches
+     * here read memory and use no derivatives, so leaving early is safe.)
+     */
+    {
+        uint dc = rbreg(g_st, 0x2200u), di = rbreg(g_st, 0x2002u);
+        if ((dc & 2u) && !(dc & 1u)) {
+            uint si = rbreg(g_st, 0x2000u);
+            uint pitch = si & 0x3fffu, ms = (si >> 16) & 3u;
+            uint nsamp = ms == 0u ? 1u : ms == 1u ? 2u : 4u;
+            uint sxn = ms >= 2u ? 2u : 1u, syn = ms >= 1u ? 2u : 1u;
+            uint px = uint(vin.pos.x), py = uint(vin.pos.y);
+            uint cov = nsamp == 1u ? 1u : (cov_in & ((1u << nsamp) - 1u));
+            bool dfloat = ((di >> 16) & 1u) != 0u;
+            uint mode = reg(g_st, 0x2205u);
+            float poff = 0.0f;
+            if (front ? ((mode >> 11) & 1u) : ((mode >> 12) & 1u)) {
+                float scale = regf(g_st, front ? 0x2380u : 0x2382u);
+                float offset = regf(g_st, front ? 0x2381u : 0x2383u);
+                poff = max(abs(dzdx), abs(dzdy)) * scale * (1.0f / 16.0f) + offset;
+            }
+            bool anyp = false;
+            for (uint s = 0u; s < nsamp && !anyp; s++) {
+                if (!((cov >> s) & 1u)) {
+                    continue;
+                }
+                float2 so = nsamp == 1u ? (float2)0.0f :
+                            (nsamp == 2u ? xe_pos2[s] : xe_pos4[s]) / 16.0f;
+                float z = zc + dzdx * so.x + dzdy * so.y + poff;
+                z = clamp(isnan(z) ? 0.0f : z, 0.0f, 1.0f);
+                uint nz = dfloat ? f32_to_20e4(z) : min(uint(round(z * 16777215.0f)), 0xffffffu);
+                uint xs = px * sxn + (sxn == 2u ? (s & 1u) : 0u);
+                uint ys = py * syn + (syn == 2u ? (sxn == 2u ? (s >> 1) : s) : 0u);
+                uint a = edram_daddr(di & 0xfffu, pitch * sxn, xs, ys);
+                anyp = xcmp((dc >> 4) & 7u, nz, ED_LD(a) >> 8);
+            }
+            if (!anyp) {
+                return;
+            }
+        }
+    }
+#endif
+    guest_main(io, g_ram, g_st);
+    /*
+     * Depth-only mode (RB_MODECONTROL 5) doesn't run the pixel shader unless
+     * it exports depth (as Xenia): no kill, no alpha test, no alpha to
+     * coverage.
+     */
+    bool zonly = (rbreg(g_st, 0x2208u) & 7u) == 5u && !((io.written >> 16) & 1u);
+    if (io.killed && !zonly) {
+        return;
+    }
+
+    uint si = rbreg(g_st, 0x2000u);                   /* RB_SURFACE_INFO */
+    uint pitch = si & 0x3fffu, ms = (si >> 16) & 3u;
+    uint nsamp = ms == 0u ? 1u : ms == 1u ? 2u : 4u;
+    uint sxn = ms >= 2u ? 2u : 1u, syn = ms >= 1u ? 2u : 1u;
+    uint px = uint(vin.pos.x), py = uint(vin.pos.y);
+    uint cov = nsamp == 1u ? 1u : (cov_in & ((1u << nsamp) - 1u));
+    float4 c0 = io.o[0];
+
+    /* alpha test (RB_COLORCONTROL / RB_ALPHA_REF) */
+    uint cc = rbreg(g_st, 0x2202u);
+    if ((cc & 8u) && !zonly && !xcmpf(cc & 7u, c0.w, regf(g_st, 0x210eu))) {
+        return;
+    }
+    /* alpha to coverage, dithered like Xenia */
+    if (((cc >> 4) & 1u) && !zonly) {
+        uint oi = ((px & 1u) << 1) | (py & 1u);
+        float off = float((cc >> (24u + oi * 2u)) & 3u);
+        uint m = 0u;
+        if (nsamp == 4u) {
+            m |= (c0.w >= 0.75f - off / 16.0f) ? 1u : 0u;
+            m |= (c0.w >= 0.25f - off / 16.0f) ? 2u : 0u;
+            m |= (c0.w >= 0.5f - off / 16.0f) ? 4u : 0u;
+            m |= (c0.w >= 1.0f - off / 16.0f) ? 8u : 0u;
+        } else if (nsamp == 2u) {
+            m |= (c0.w >= 0.5f - off / 8.0f) ? 1u : 0u;
+            m |= (c0.w >= 1.0f - off / 8.0f) ? 2u : 0u;
+        } else {
+            m = (c0.w >= 1.0f - off / 4.0f) ? 1u : 0u;
+        }
+        cov &= m;
+    }
+    if (!cov) {
+        return;
+    }
+
+    /* depth / stencil, per sample */
+    uint dc = rbreg(g_st, 0x2200u), di = rbreg(g_st, 0x2002u);
+    bool zen = (dc & 2u) != 0u, zwr = (dc & 4u) != 0u, sten = (dc & 1u) != 0u;
+    if (zen || sten) {
+        bool dfloat = ((di >> 16) & 1u) != 0u;
+        bool back = !front && ((dc >> 7) & 1u);
+        uint srm = reg(g_st, back ? 0x210cu : 0x210du);
+        uint sref = srm & 0xffu, smask = (srm >> 8) & 0xffu, swmask = (srm >> 16) & 0xffu;
+        uint sfunc = back ? (dc >> 20) : (dc >> 8);
+        uint sfail = back ? (dc >> 23) : (dc >> 11);
+        uint szpass = back ? (dc >> 26) : (dc >> 14);
+        uint szfail = back ? (dc >> 29) : (dc >> 17);
+        uint mode = reg(g_st, 0x2205u);
+        float poff = 0.0f;
+        bool pofs_en = front ? ((mode >> 11) & 1u) : ((mode >> 12) & 1u);
+        if (pofs_en) {
+            float scale = regf(g_st, front ? 0x2380u : 0x2382u);
+            float offset = regf(g_st, front ? 0x2381u : 0x2383u);
+            poff = max(abs(dzdx), abs(dzdy)) * scale * (1.0f / 16.0f) + offset;
+        }
+        bool zexport = ((io.written >> 16) & 1u) != 0u;
+        for (uint s = 0u; s < nsamp; s++) {
+            if (!((cov >> s) & 1u)) {
+                continue;
+            }
+            float2 so = nsamp == 1u ? (float2)0.0f :
+                        (nsamp == 2u ? xe_pos2[s] : xe_pos4[s]) / 16.0f;
+            float z = zexport ? io.depth : zc + dzdx * so.x + dzdy * so.y + poff;
+            z = clamp(isnan(z) ? 0.0f : z, 0.0f, 1.0f);
+            /* round to nearest even, as Metal's rint */
+            uint nz = dfloat ? f32_to_20e4(z) : min(uint(round(z * 16777215.0f)), 0xffffffu);
+            uint xs = px * sxn + (sxn == 2u ? (s & 1u) : 0u);
+            uint ys = py * syn + (syn == 2u ? (sxn == 2u ? (s >> 1) : s) : 0u);
+            uint a = edram_daddr(di & 0xfffu, pitch * sxn, xs, ys);
+            uint cur = ED_LD(a);
+            bool zpass = !zen || xcmp((dc >> 4) & 7u, nz, cur >> 8);
+            uint sv = cur & 0xffu;
+            bool spass = !sten || xcmp(sfunc, sref & smask, sv & smask);
+            uint nv = cur;
+            if (sten) {
+                uint op = !spass ? sfail : !zpass ? szfail : szpass;
+                uint ns = stencil_op(op, sv, sref);
+                nv = (nv & ~swmask) | (ns & swmask);
+            }
+            if (spass && zpass && zen && zwr) {
+                nv = (nz << 8) | (nv & 0xffu);
+            }
+            if (nv != cur) {
+                ED_ST(a, nv);
+            }
+            if (!(spass && zpass)) {
+                cov &= ~(1u << s);
+            }
+        }
+        if (!cov) {
+            return;
+        }
+    }
+    if ((rbreg(g_st, 0x2208u) & 7u) == 5u) {
+        return;                                     /* depth-only pass */
+    }
+
+    /* colour targets 0..3 */
+    float4 k = float4(regf(g_st, 0x2105u), regf(g_st, 0x2106u), regf(g_st, 0x2107u),
+                      regf(g_st, 0x2108u));
+    uint cmask = rbreg(g_st, 0x2104u);
+    for (uint rt = 0u; rt < 4u; rt++) {
+        uint mask = (cmask >> (rt * 4u)) & 0xfu;
+        if (!mask || (rt > 0u && !((io.written >> rt) & 1u))) {
+            continue;
+        }
+        uint ci = rbreg(g_st, rt == 0u ? 0x2001u : 0x2002u + rt);
+        uint fmt = (ci >> 16) & 0xfu;
+        bool wide = rt_wide(fmt);
+        int bias = int(ci << 6) >> 26;
+        float4 src = io.o[rt];
+        if (bias) {
+            src *= ldexp(1.0f, float(bias));
+        }
+        src = rt_clamp_src(fmt, src);
+        uint bc = rbreg(g_st, rt == 0u ? 0x2201u : 0x2208u + rt);
+        bool blending = bc != 0x00010001u;
+        bool4 wm = bool4((mask & 1u) != 0u, (mask & 2u) != 0u, (mask & 4u) != 0u,
+                         (mask & 8u) != 0u);
+        uint2 packed_src = rt_pack(fmt, src);
+        if (blending && blend_is_noop(bc, src, k, mask)) {
+            continue;               /* dst unchanged: skip the ordered RMW */
+        }
+        bool replace = blending && mask == 0xfu && blend_is_replace(bc, src, k);
+        if (replace) {
+            packed_src = rt_pack(fmt, do_blend(bc, src, (float4)0.0f, k));
+        }
+        bool need_old = !((!blending && mask == 0xfu) || replace);
+        for (uint s = 0u; s < nsamp; s++) {
+            if (!((cov >> s) & 1u)) {
+                continue;
+            }
+            uint xs = px * sxn + (sxn == 2u ? (s & 1u) : 0u);
+            uint ys = py * syn + (syn == 2u ? (sxn == 2u ? (s >> 1) : s) : 0u);
+            uint a = edram_addr(ci & 0xfffu, pitch * sxn, xs, ys, wide);
+            uint a1 = (a + 1u) % XE_EDRAM_WORDS;
+            uint2 old = need_old ? uint2(ED_LD(a), wide ? ED_LD(a1) : 0u) : (uint2)0u;
+            uint2 nw;
+            if (!need_old) {
+                nw = packed_src;
+            } else {
+                float4 dst = rt_unpack(fmt, old.x, old.y);
+                float4 res = blending ? do_blend(bc, src, dst, k) : src;
+                res = select(wm, res, dst);
+                nw = rt_pack(fmt, res);
+            }
+            if (need_old ? nw.x != old.x : true) {
+                ED_ST(a, nw.x);
+            }
+            if (wide && (need_old ? nw.y != old.y : true)) {
+                ED_ST(a1, nw.y);
+            }
+        }
+    }
+}
+#endif
 
 /* ------------------------------------------------------------------ */
 /* base kernels: resolve, clear, command-processor memory writes       */
