@@ -1,5 +1,5 @@
 /*
- * Microsoft Xbox 360 (Jasper-era) machine.
+ * Microsoft Xbox 360 machine (Falcon, Jasper and Corona boards).
  *
  * Modelled:
  *   - six Xenon hardware threads (3 cores x 2 SMT threads), thread 0
@@ -254,6 +254,8 @@ struct Xbox360MachineState {
     uint32_t uart_cfg;
 
     char *nand_path;
+    char *board_name;          /* board=auto|falcon|jasper|corona */
+    const struct X360Board *board;
     char *onebl_key_hex;
     char *cpu_key_hex;
     char *dvd_key_hex;         /* key vault +0x100, for the DVD drive */
@@ -449,8 +451,134 @@ static void load_nand(Xbox360MachineState *s)
     }
 }
 
-static void load_fuses(Xbox360MachineState *s)
+/*
+ * Board revisions.  What software looks at to tell them apart (libxenon's
+ * xenon_get_console_type, drivers/xb360/xb360.c): the CPU's PVR (<= 0x710500
+ * "Loki" = Falcon/Jasper, <= 0x710800 "Vejle" = Trinity/Corona), the PCI
+ * bridge revision (Jasper >= 0x60; >= 0x70 together with a non-zero SFCX
+ * register 0xFC means an eMMC Corona), and the "DVE" version from SMC
+ * analog register 0xFE (>= 0x20 on a Vejle CPU = Corona, not Trinity).
+ * CB_B also checks the GPU family in the Xenos PCI device ID.
+ *
+ * SFCX CONFIG (libxenon's sfcx_init): bits 17-18 select the controller
+ * (0 = original small block, meta type 0; 1 = 16 MiB "big on small",
+ * meta type 1; 2 = large block), bits 4-5 the size.  Corona 16 MiB NANDs
+ * are meta type 1, like Jasper 16 MiB and Trinity.
+ *
+ * The Falcon and Jasper values have booted retail CBs.  The Corona PCI
+ * bridge revision and Xenos ID are inferred, not taken from hardware:
+ * X360_PCI_BRIDGE_REV, X360_XENOS_ID and X360_DVE override them.
+ */
+typedef struct X360Board {
+    const char *name;
+    const char *cpu;            /* CPU type: its PVR */
+    uint8_t bridge_rev;
+    uint16_t xenos_id;
+    uint8_t dve;                /* 0 = keep the HANA reset value */
+    uint32_t sfcx_config;
+} X360Board;
+
+#define X360_CPU_LOKI       POWERPC_CPU_TYPE_NAME("xenon")
+#define X360_CPU_VEJLE      POWERPC_CPU_TYPE_NAME("xenon-vejle")
+#define SFCX_CFG_SMALL      ((1 << 19) | (4 << 21) | (1 << 4))
+#define SFCX_CFG_BOS        ((1 << 17) | (1 << 19) | (4 << 21) | (1 << 4))
+#define SFCX_CFG_LARGE      ((2 << 17) | (1 << 19) | (4 << 21) | (2 << 4))
+
+static const X360Board x360_boards[] = {
+    { "falcon", X360_CPU_LOKI,  0x50, 0x5821, 0,    SFCX_CFG_SMALL },
+    { "jasper", X360_CPU_LOKI,  0x60, 0x5831, 0,    SFCX_CFG_LARGE },
+    { "jasper", X360_CPU_LOKI,  0x60, 0x5831, 0,    SFCX_CFG_BOS },
+    { "corona", X360_CPU_VEJLE, 0x70, 0x5851, 0x21, SFCX_CFG_BOS },
+};
+enum { X360_FALCON, X360_JASPER_BB, X360_JASPER_16, X360_CORONA };
+
+/*
+ * The block number in the spare area of block 1's first page says which
+ * meta layout the dump uses: type 0 keeps it in bytes 0-1 (little-endian),
+ * type 1 in bytes 1-2.  -1 = no spare areas or not recognisable.
+ */
+static int nand_meta_type(Xbox360MachineState *s)
 {
+    const uint8_t *sp;
+
+    if (!s->nand_has_ecc || s->nand_pages <= 32) {
+        return -1;
+    }
+    sp = s->nand_raw + 32 * 0x210 + 0x200;
+    if (sp[0] == 1 && sp[1] == 0) {
+        return 0;
+    }
+    if (sp[1] == 1 && (sp[2] & 0xf) == 0) {
+        return 1;
+    }
+    return -1;
+}
+
+static void x360_pick_board(Xbox360MachineState *s)
+{
+    const char *why;
+    unsigned cb = 0;
+    int meta = -1;
+
+    if (s->nand_data) {
+        uint32_t cb_off = ldl_be_p(s->nand_data + 8);
+        if (cb_off + 4 <= s->nand_size && s->nand_data[cb_off] == 'C' &&
+            s->nand_data[cb_off + 1] == 'B') {
+            cb = lduw_be_p(s->nand_data + cb_off + 2);
+        }
+        meta = nand_meta_type(s);
+    }
+
+    if (s->board_name && strcmp(s->board_name, "auto")) {
+        why = "board=";
+        if (!strcmp(s->board_name, "falcon")) {
+            s->board = &x360_boards[X360_FALCON];
+        } else if (!strcmp(s->board_name, "jasper")) {
+            s->board = &x360_boards[s->nand_data && s->nand_size <= 16 * MiB
+                                    ? X360_JASPER_16 : X360_JASPER_BB];
+        } else if (!strcmp(s->board_name, "corona")) {
+            s->board = &x360_boards[X360_CORONA];
+        } else {
+            error_report("xbox360: board must be auto, falcon, jasper or "
+                         "corona, not '%s'", s->board_name);
+            exit(1);
+        }
+    } else if (!s->nand_data) {
+        why = "no NAND";
+        s->board = &x360_boards[X360_JASPER_BB];
+    } else if (s->nand_size > 16 * MiB) {
+        why = "large-block NAND";
+        s->board = &x360_boards[X360_JASPER_BB];
+    } else if (cb >= 13121) {
+        /* Corona CBs are 13121 and later; Trinity's are 9188-9230 */
+        why = "16 MiB NAND, Corona CB";
+        s->board = &x360_boards[X360_CORONA];
+    } else if (meta == 1) {
+        why = "16 MiB NAND, meta type 1";
+        s->board = &x360_boards[X360_JASPER_16];
+        if (cb >= 9188) {
+            warn_report("xbox360: CB %u looks like a Trinity, which is not "
+                        "modelled; trying a Jasper", cb);
+        }
+    } else {
+        why = "16 MiB small-block NAND";
+        s->board = &x360_boards[X360_FALCON];
+    }
+    if (s->board == &x360_boards[X360_CORONA] && meta == 0) {
+        warn_report("xbox360: a Corona NAND normally has meta type 1 spare "
+                    "areas; this dump has type 0");
+    }
+    info_report("xbox360: board %s (%s%s, CB %u)", s->board->name, why,
+                strcmp(why, "board=") ? "" : s->board_name, cb);
+}
+
+static unsigned long x360_env_hex(const char *name, unsigned long dflt)
+{
+    const char *v = getenv(name);
+    return v && *v ? strtoul(v, NULL, 16) : dflt;
+}
+
+static void load_fuses(Xbox360MachineState *s){
     /* Retail defaults; lines 3..6 hold the per-console CPU key. */
     s->fuse[0] = 0xC0FFFFFFFFFFFFFFULL;
     s->fuse[1] = 0x0F0F0F0F0F0F0FF0ULL;
@@ -5583,6 +5711,14 @@ static void xbox360_reset(void *opaque)
      */
     memcpy(s->smc_ana, x360_fat_hana_reset, sizeof(s->smc_ana));
     s->smc_ana[0x3f] = (s->smc_ana[0x3f] & ~0xff0000u) | (0x21u << 16);
+    {
+        /* libxenon's xenon_get_DVE: low nibble bits 0-3, high 16-19 */
+        unsigned dve = x360_env_hex("X360_DVE", s->board->dve);
+        if (dve) {
+            s->smc_ana[0xfe] = (s->smc_ana[0xfe] & ~0xf000fu) |
+                               ((dve & 0xf0u) << 12) | (dve & 0xfu);
+        }
+    }
 
     if (s->have_kernel) {
         /* Enter like a JTAG/RGH console hands over: HRMOR 0, real mode. */
@@ -5778,6 +5914,7 @@ static void xbox360_init(MachineState *machine)
 {
     Xbox360MachineState *s = XBOX360_MACHINE(machine);
     MemoryRegion *sysmem = get_system_memory();
+    const char *cpu_type;
     uint32_t *stub;
 
     x360_state = s;
@@ -5797,10 +5934,14 @@ static void xbox360_init(MachineState *machine)
     if (s->nand_path) {
         load_nand(s);
     }
+    x360_pick_board(s);
     load_fuses(s);
+    /* -cpu xenon (the default) follows the board: Loki or Vejle PVR */
+    cpu_type = strcmp(machine->cpu_type, X360_CPU_LOKI) ? machine->cpu_type
+                                                        : s->board->cpu;
 
     for (int i = 0; i < X360_NR_THREADS; i++) {
-        s->cpu[i] = POWERPC_CPU(cpu_create(machine->cpu_type));
+        s->cpu[i] = POWERPC_CPU(cpu_create(cpu_type));
         cpu_ppc_tb_init(&s->cpu[i]->env, X360_TB_FREQ);
     }
     ppc_xenon_ctrl_hook = x360_ctrl_hook;
@@ -5930,19 +6071,18 @@ static void xbox360_init(MachineState *machine)
                              &s->pcispace, 0, X360_PCI_SIZE);
     memory_region_add_subregion(sysmem, X360_PCI_ALIAS, &s->pcialias);
 
-    /* PCI config: host bridge (Jasper rev 0x60), Xenos (Jasper 0x5831) */
     /*
-     * Board identity.  A 16 MiB small-block NAND means a pre-Jasper image
-     * (Falcon CB 5774 accepts only Xenos families 0x5811/0x5821), so look
-     * like a Falcon: bridge revision < 0x60 and Xenos 0x5821.  Otherwise
-     * a Jasper (bridge >= 0x60, Xenos 0x5831).  PCI 0:1's real ID is not
-     * known; CB_B only checks that bits 4-7 of it give the GPU family.
+     * PCI config: host bridge and Xenos identify the board (see
+     * x360_boards; Falcon CB 5774 accepts only Xenos families 0x5811/
+     * 0x5821).  PCI 0:1's real ID is not known; CB_B only checks that
+     * bits 4-7 of it give the GPU family.
      */
     {
-        bool falcon = s->nand_data && s->nand_size <= 16 * MiB;
-        uint16_t xenos = falcon ? 0x5821 : 0x5831;
+        uint16_t xenos = x360_env_hex("X360_XENOS_ID", s->board->xenos_id);
+        uint8_t rev = x360_env_hex("X360_PCI_BRIDGE_REV",
+                                   s->board->bridge_rev);
 
-        pcicfg_add(s, 0x00, 0x1414, 0x5800, falcon ? 0x50 : 0x60, 0x060000);
+        pcicfg_add(s, 0x00, 0x1414, 0x5800, rev, 0x060000);
         pcicfg_add(s, 0x01, 0x1414, xenos, 0x01, 0x058000);
         pcicfg_add(s, 0x02, 0x1414, xenos, 0x01, 0x030000);
         /* southbridge (bus 1): SATA controllers, DVD (dev 1) and HDD (dev 2) */
@@ -5952,8 +6092,8 @@ static void xbox360_init(MachineState *machine)
         stl_le_p(s->pcicfg_space[0x21] + 0x14, 0xEA001220);
         stl_le_p(s->pcicfg_space[0x22] + 0x10, 0xEA001300);
         stl_le_p(s->pcicfg_space[0x22] + 0x14, 0xEA001320);
-        info_report("xbox360: board identity: %s (Xenos %04x)",
-                    falcon ? "Falcon" : "Jasper", xenos);
+        info_report("xbox360: board identity: %s (CPU %s, PCI bridge rev "
+                    "%02x, Xenos %04x)", s->board->name, cpu_type, rev, xenos);
     }
     stl_le_p(s->pcicfg_space[1] + 0x10, 0xE0000000);
     stl_le_p(s->pcicfg_space[2] + 0x10, 0xEC800000);
@@ -6144,14 +6284,8 @@ static void xbox360_init(MachineState *machine)
     s->clk_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, x360_clk_tick, s);
     timer_mod(s->clk_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1);
 
-    if (s->nand_data && s->nand_size <= 16 * MiB) {
-        /* Pre-Jasper small-block 16 MiB (e.g. Falcon/Zephyr image) */
-        s->sfcx_reg[SFCX_CONFIG / 4] = (1 << 19) | (4 << 21) | (1 << 4);
-    } else {
-        /* Jasper big-block (256 MiB) controller configuration */
-        s->sfcx_reg[SFCX_CONFIG / 4] =
-            (2 << 17) | (1 << 19) | (4 << 21) | (2 << 4);
-    }
+    /* small block, 16 MiB "big on small" or large block (x360_boards) */
+    s->sfcx_reg[SFCX_CONFIG / 4] = s->board->sfcx_config;
     memory_region_init_io(&s->sfcx, NULL, &sfcx_ops, s, "xbox360.sfcx",
                           0x100);
     memory_region_add_subregion(&s->pcispace, X360_SFCX_BASE - X360_PCI_BASE,
@@ -6235,6 +6369,19 @@ static void set_rsa_bypass(Object *obj, bool value, Error **errp)
     XBOX360_MACHINE(obj)->rsa_bypass = value;
 }
 
+static char *get_board(Object *obj, Error **errp)
+{
+    return g_strdup(XBOX360_MACHINE(obj)->board_name ?: "auto");
+}
+
+static void set_board(Object *obj, const char *value, Error **errp)
+{
+    Xbox360MachineState *s = XBOX360_MACHINE(obj);
+
+    g_free(s->board_name);
+    s->board_name = g_strdup(value);
+}
+
 static bool get_glitch(Object *obj, Error **errp)
 {
     return XBOX360_MACHINE(obj)->glitch;
@@ -6260,6 +6407,7 @@ static void xbox360_class_init(ObjectClass *oc, const void *data)
     MachineClass *mc = MACHINE_CLASS(oc);
     static const char * const valid_cpu_types[] = {
         POWERPC_CPU_TYPE_NAME("xenon"),
+        POWERPC_CPU_TYPE_NAME("xenon-vejle"),
         NULL,
     };
 
@@ -6276,6 +6424,10 @@ static void xbox360_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "nand", get_nand_path, set_nand_path);
     object_class_property_set_description(oc, "nand",
         "Your console's NAND dump (with or without ECC)");
+    object_class_property_add_str(oc, "board", get_board, set_board);
+    object_class_property_set_description(oc, "board",
+        "Board revision: auto (from the NAND, the default), falcon, jasper "
+        "or corona");
     object_class_property_add_str(oc, "onebl-key", get_onebl_key_hex,
                                   set_onebl_key_hex);
     object_class_property_set_description(oc, "onebl-key",

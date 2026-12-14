@@ -368,6 +368,7 @@ enum {
 #define CPU_POWERPC_CELL_v32         CPU_POWERPC_CELL_v31
     /* Xbox 360 "Xenon" (Waternoose) PPE, Jasper-era (65nm "Loki") revision */
     CPU_POWERPC_XENON              = 0x00710500,
+    CPU_POWERPC_XENON_VEJLE        = 0x00710800, /* Trinity/Corona */
     CPU_POWERPC_RS64               = 0x00330000,
     CPU_POWERPC_RS64II             = 0x00340000,
     CPU_POWERPC_RS64III            = 0x00360000,

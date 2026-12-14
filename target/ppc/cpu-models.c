@@ -732,6 +732,8 @@
                 "POWER5+ v2.1")
     POWERPC_DEF("xenon",         CPU_POWERPC_XENON,                  XENON,
                 "Xbox 360 Xenon (3-core PPE)")
+    POWERPC_DEF("xenon-vejle",   CPU_POWERPC_XENON_VEJLE,            XENON,
+                "Xbox 360 Xenon, Vejle (Trinity/Corona) revision")
     POWERPC_DEF("power7_v2.3",   CPU_POWERPC_POWER7_v23,             POWER7,
                 "POWER7 v2.3")
     POWERPC_DEF("power7p_v2.1",  CPU_POWERPC_POWER7P_v21,            POWER7,

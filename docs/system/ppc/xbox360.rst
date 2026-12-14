@@ -1,8 +1,8 @@
 Microsoft Xbox 360 (``xbox360``)
 ================================
 
-The ``xbox360`` machine emulates a Jasper-era Xbox 360 console: the
-three-core, six-thread Xenon CPU, 512 MiB of RAM, the southbridge devices
+The ``xbox360`` machine emulates an Xbox 360 console (Falcon, Jasper or
+Corona board): the three-core, six-thread Xenon CPU, 512 MiB of RAM, the southbridge devices
 and the Xenos GPU.  It runs the console's own boot chain from a dump of
 its NAND flash, or homebrew such as XeLL.
 
@@ -20,7 +20,8 @@ AArch64 code and is only available on arm64 hosts.
 Emulated devices
 ----------------
 
-* Xenon CPU (``-cpu xenon``): six hardware threads with the hypervisor
+* Xenon CPU (``-cpu xenon``, or ``xenon-vejle`` with the Corona's PVR):
+  six hardware threads with the hypervisor
   mode, the software-managed TLB and the VMX128 vector extension.
 * Per-thread interrupt controller (IIC) with inter-processor interrupts.
 * Southbridge: debug UART, SMC (power, real-time clock, tray, AV pack,
@@ -41,6 +42,18 @@ Machine options
 ``nand=<file>``
   The console's NAND dump, with or without ECC data.
 
+``board=auto|falcon|jasper|corona``
+  The board revision the boot chain sees: CPU PVR, PCI bridge revision,
+  Xenos device ID, the analog chip's DVE version and the NAND controller's
+  configuration.  ``auto`` (the default) picks it from the NAND dump: a
+  large-block NAND is a Jasper; a 16 MiB NAND is a Corona if its CB is
+  13121 or later, a Jasper if its spare areas use the 16 MiB "big on
+  small" layout, and a Falcon otherwise.  The Corona's PCI bridge revision
+  (0x70) and Xenos ID (0x5851) are inferred rather than read from a
+  console; the environment variables ``X360_PCI_BRIDGE_REV``,
+  ``X360_XENOS_ID`` and ``X360_DVE`` (hex) override them.  Trinity and the
+  eMMC (4 GB) Corona are not modelled.
+
 ``onebl-key=<hex>``
   The 1BL key (32 hex digits), used to decrypt CB_A.
 
@@ -57,7 +70,7 @@ Machine options
 
 ``rgh-patches=<file>``
   Apply an xeBuild kernel/hypervisor patch set (for example
-  ``patches_g2falcon.bin``) before the hypervisor starts, as a glitched
+  ``patches_g2falcon.bin`` or ``patches_g2corona.bin``) before the hypervisor starts, as a glitched
   console's patched CD does.
 
 ``rsa-bypass=on``
