@@ -44,8 +44,8 @@ Machine options
 
 ``board=auto|falcon|jasper|corona``
   The board revision the boot chain sees: CPU PVR, PCI bridge revision,
-  Xenos device ID, the analog chip's DVE version and the NAND controller's
-  configuration.  ``auto`` (the default) picks it from the NAND dump: a
+  Xenos device ID, the analog chip's DVE version, the SMC version and the
+  NAND controller's configuration.  ``auto`` (the default) picks it from the NAND dump: a
   large-block NAND is a Jasper; a 16 MiB NAND is a Corona if its CB is
   13121 or later, a Jasper if its spare areas use the 16 MiB "big on
   small" layout, and a Falcon otherwise.  The Corona's PCI bridge revision
@@ -53,6 +53,12 @@ Machine options
   console; the environment variables ``X360_PCI_BRIDGE_REV``,
   ``X360_XENOS_ID`` and ``X360_DVE`` (hex) override them.  Trinity and the
   eMMC (4 GB) Corona are not modelled.
+
+``smc-version=<hex>``
+  The three version bytes the SMC reports (command 0x12), as stored at
+  offset 0x100 of the decrypted SMC image; J-Runner shows ``620205`` as
+  "v6.2(2.05)".  The default follows the board: ``410203``, or ``620205``
+  for a Corona.  QEMU does not decrypt the SMC image to read them.
 
 ``onebl-key=<hex>``
   The 1BL key (32 hex digits), used to decrypt CB_A.

@@ -256,6 +256,8 @@ struct Xbox360MachineState {
     char *nand_path;
     char *board_name;          /* board=auto|falcon|jasper|corona */
     const struct X360Board *board;
+    char *smc_version_str;     /* smc-version=<6 hex digits> */
+    uint8_t smc_ver[3];        /* SMC command 0x12 reply bytes 1-3 */
     char *onebl_key_hex;
     char *cpu_key_hex;
     char *dvd_key_hex;         /* key vault +0x100, for the DVD drive */
@@ -465,6 +467,12 @@ static void load_nand(Xbox360MachineState *s)
  * meta type 1; 2 = large block), bits 4-5 the size.  Corona 16 MiB NANDs
  * are meta type 1, like Jasper 16 MiB and Trinity.
  *
+ * The SMC answers command 0x12 with three version bytes that its firmware
+ * also keeps at offset 0x100 (J-Runner shows 62 02 05 as "v6.2(2.05)");
+ * they come from the encrypted SMC image, so they are set per board here
+ * (smc-version= overrides them).  41 02 03 is from a fat console (via
+ * xenon-emu), 62 02 05 from a retail Corona SMC.
+ *
  * The Falcon and Jasper values have booted retail CBs.  The Corona PCI
  * bridge revision and Xenos ID are inferred, not taken from hardware:
  * X360_PCI_BRIDGE_REV, X360_XENOS_ID and X360_DVE override them.
@@ -476,6 +484,7 @@ typedef struct X360Board {
     uint16_t xenos_id;
     uint8_t dve;                /* 0 = keep the HANA reset value */
     uint32_t sfcx_config;
+    uint8_t smc_ver[3];
 } X360Board;
 
 #define X360_CPU_LOKI       POWERPC_CPU_TYPE_NAME("xenon")
@@ -485,10 +494,14 @@ typedef struct X360Board {
 #define SFCX_CFG_LARGE      ((2 << 17) | (1 << 19) | (4 << 21) | (2 << 4))
 
 static const X360Board x360_boards[] = {
-    { "falcon", X360_CPU_LOKI,  0x50, 0x5821, 0,    SFCX_CFG_SMALL },
-    { "jasper", X360_CPU_LOKI,  0x60, 0x5831, 0,    SFCX_CFG_LARGE },
-    { "jasper", X360_CPU_LOKI,  0x60, 0x5831, 0,    SFCX_CFG_BOS },
-    { "corona", X360_CPU_VEJLE, 0x70, 0x5851, 0x21, SFCX_CFG_BOS },
+    { "falcon", X360_CPU_LOKI,  0x50, 0x5821, 0,    SFCX_CFG_SMALL,
+      { 0x41, 0x02, 0x03 } },
+    { "jasper", X360_CPU_LOKI,  0x60, 0x5831, 0,    SFCX_CFG_LARGE,
+      { 0x41, 0x02, 0x03 } },
+    { "jasper", X360_CPU_LOKI,  0x60, 0x5831, 0,    SFCX_CFG_BOS,
+      { 0x41, 0x02, 0x03 } },
+    { "corona", X360_CPU_VEJLE, 0x70, 0x5851, 0x21, SFCX_CFG_BOS,
+      { 0x62, 0x02, 0x05 } },
 };
 enum { X360_FALCON, X360_JASPER_BB, X360_JASPER_16, X360_CORONA };
 
@@ -570,6 +583,24 @@ static void x360_pick_board(Xbox360MachineState *s)
     }
     info_report("xbox360: board %s (%s%s, CB %u)", s->board->name, why,
                 strcmp(why, "board=") ? "" : s->board_name, cb);
+
+    memcpy(s->smc_ver, s->board->smc_ver, sizeof(s->smc_ver));
+    if (s->smc_version_str) {
+        const char *v = s->smc_version_str;
+        if (strlen(v) != 6 || strspn(v, "0123456789abcdefABCDEF") != 6) {
+            error_report("xbox360: smc-version must be 6 hex digits (the "
+                         "SMC's version bytes, e.g. 620205), not '%s'", v);
+            exit(1);
+        }
+        for (int i = 0; i < 3; i++) {
+            char byte[3] = { v[i * 2], v[i * 2 + 1], 0 };
+            s->smc_ver[i] = strtoul(byte, NULL, 16);
+        }
+    }
+    info_report("xbox360: SMC version %02x %02x %02x (v%x.%x, %x.%02x)",
+                s->smc_ver[0], s->smc_ver[1], s->smc_ver[2],
+                s->smc_ver[0] >> 4, s->smc_ver[0] & 0xf, s->smc_ver[1],
+                s->smc_ver[2]);
 }
 
 static unsigned long x360_env_hex(const char *name, unsigned long dflt)
@@ -2112,8 +2143,13 @@ static void smc_command(Xbox360MachineState *s)
             r[1] = 1;                       /* failed */
         }
         break;
-    case 0x12:              /* SMC version */
-        r[1] = 0x41; r[2] = 0x02; r[3] = 0x03;
+    case 0x12:              /* SMC version (see x360_boards) */
+        /*
+         * The firmware follows the three version bytes with three bytes
+         * of its own state, not modelled (zero).
+         */
+        memcpy(r + 1, s->smc_ver, sizeof(s->smc_ver));
+        memset(r + 4, 0, 3);
         break;
     case 0x90:              /* Argon (RF module) request */
         /*
@@ -6382,6 +6418,19 @@ static void set_board(Object *obj, const char *value, Error **errp)
     s->board_name = g_strdup(value);
 }
 
+static char *get_smc_version(Object *obj, Error **errp)
+{
+    return g_strdup(XBOX360_MACHINE(obj)->smc_version_str ?: "");
+}
+
+static void set_smc_version(Object *obj, const char *value, Error **errp)
+{
+    Xbox360MachineState *s = XBOX360_MACHINE(obj);
+
+    g_free(s->smc_version_str);
+    s->smc_version_str = *value ? g_strdup(value) : NULL;
+}
+
 static bool get_glitch(Object *obj, Error **errp)
 {
     return XBOX360_MACHINE(obj)->glitch;
@@ -6428,6 +6477,11 @@ static void xbox360_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "board",
         "Board revision: auto (from the NAND, the default), falcon, jasper "
         "or corona");
+    object_class_property_add_str(oc, "smc-version", get_smc_version,
+                                  set_smc_version);
+    object_class_property_set_description(oc, "smc-version",
+        "SMC version bytes (6 hex digits, as at offset 0x100 of the "
+        "decrypted SMC; default from the board: 410203, Corona 620205)");
     object_class_property_add_str(oc, "onebl-key", get_onebl_key_hex,
                                   set_onebl_key_hex);
     object_class_property_set_description(oc, "onebl-key",
