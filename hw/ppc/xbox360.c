@@ -158,7 +158,8 @@ struct Xbox360MachineState {
     MemoryRegion ram_mirror, ram_mirror_part[4 * GiB / X360_RAM_SIZE];
     MemoryRegion ram_prot[2][256];
     MemoryRegion biu;          /* PCI 0:1 GPU host interface (BAR0) */
-    MemoryRegion pcibr, smcctl;
+    MemoryRegion pcibr, smcctl, gpio;
+    uint32_t gpio_reg[12];       /* Corona: 0xEA001020-0x4F */
     struct X360Enet *enet;
     MemoryRegion audio, xma;
     uint32_t xma_reg[0x100];        /* XMA registers 0x600..0x6ff */
@@ -250,6 +251,9 @@ struct Xbox360MachineState {
     unsigned edram_seq[4];
     uint32_t mc_data[2][8];         /* last 8 write-data words per channel */
     uint32_t mc_cfg[2], mc_sel[2];  /* 0x2028/0x2128 latch + selector */
+    /* Corona: registers behind Xenos 0x15e0 (index) / 0x15e8 (data) */
+    uint32_t gpu_ind_key[64], gpu_ind_val[64];
+    uint32_t gpu_ind_n;
     CharFrontend serial;
     uint32_t uart_cfg;
 
@@ -930,6 +934,42 @@ static void x360_hrmor_hook(PowerPCCPU *cpu, target_ulong val)
     x360_patch_hv_pkcs_verify();
 }
 
+/*
+ * Corona CD 12905 splits the check: a wrapper "bl verify; cntlzw r11,r3;
+ * rlwinm r3,r11,27,31,31" returns 1 when the inner routine returns 0, and
+ * the inner routine starts with the same key-size check, as "lwz r11,0(r6)
+ * ... cmplwi cr6,r11,32".  Find the wrapper through that and return the
+ * offset of its first instruction (its mflr r12), or 0.
+ */
+static uint32_t x360_find_sigverify_wrapper(const uint8_t *cd, uint32_t size)
+{
+    for (uint32_t i = 8; i + 8 <= size; i += 4) {
+        uint32_t bl = ldl_be_p(cd + i - 4), callee, j, w;
+        bool lwz = false, cmp = false;
+
+        if (ldl_be_p(cd + i) != 0x7c6b0034 ||          /* cntlzw r11,r3 */
+            ldl_be_p(cd + i + 4) != 0x5563dffe ||      /* rlwinm r3,... */
+            (bl & 0xfc000003) != 0x48000001) {
+            continue;
+        }
+        callee = i - 4 + (int32_t)((bl & 0x03fffffc) << 6) / 64;
+        for (j = callee; j < callee + 0x30 && j + 4 <= size; j += 4) {
+            w = ldl_be_p(cd + j);
+            lwz |= w == 0x81660000;                     /* lwz r11,0(r6) */
+            cmp |= lwz && w == 0x2b0b0020;              /* cmplwi cr6,r11,32 */
+        }
+        if (!cmp) {
+            continue;
+        }
+        for (j = i - 4; j + 0x20 >= i && j >= 4; j -= 4) {
+            if (ldl_be_p(cd + j) == 0x7d8802a6) {       /* mflr r12 */
+                return j;
+            }
+        }
+    }
+    return 0;
+}
+
 static void x360_patch_cd_sigverify(Xbox360MachineState *s)
 {
     static const uint32_t pat[] = { 0x81460000, 0x81660004, 0x2b0a0020 };
@@ -964,7 +1004,19 @@ static void x360_patch_cd_sigverify(Xbox360MachineState *s)
         }
     }
     if (!s->rsa_patched) {
-        warn_report("xbox360: rsa-bypass: CD signature verify not found");
+        uint32_t w = x360_find_sigverify_wrapper(cd, size);
+        if (w) {
+            uint8_t stub[8];
+            stl_be_p(stub, 0x38600001);         /* li r3,1 */
+            stl_be_p(stub + 4, 0x4e800020);     /* blr */
+            address_space_write(&address_space_memory, 0x04000000 + w,
+                                MEMTXATTRS_UNSPECIFIED, stub, sizeof(stub));
+            info_report("xbox360: rsa-bypass: CD (build %u) signature "
+                        "verify wrapper at CD+0x%x forced to succeed",
+                        lduw_be_p(hdr + 2), w);
+        } else {
+            warn_report("xbox360: rsa-bypass: CD signature verify not found");
+        }
         s->rsa_patched = true;
     }
     g_free(cd);
@@ -1201,6 +1253,56 @@ static void smcctl_write(void *opaque, hwaddr addr, uint64_t val,
     qemu_log_mask(CPU_LOG_INT, "smcctl W %02x <- %08x\n",
                   (unsigned)addr + 0x50, (uint32_t)val);
 }
+
+/*
+ * Corona GPIO block at 0xEA001020 (from the 17559 kernel's accessor, which
+ * takes an index 0-8): 0x20-0x30 and 0x44 are read-modify-write registers,
+ * 0x34 / 0x38 set / clear output pins, 0x40 reads the input pins and
+ * 0x48 / 0x4C a 64-bit counter.  The kernel bit-bangs SPI on it (0x4000
+ * chip select, active low; 0x40 clock; 0x80 data out; input bit 15 data
+ * in, bit 11 ready) to a chip it identifies as 0x03EF2011, waiting for
+ * ready before every command.  Nothing is attached here: ready reads 1 and
+ * data in 0, so the kernel finds no chip and carries on.
+ */
+#define X360_GPIO_READY     (1u << 11)
+
+static uint64_t gpio_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Xbox360MachineState *s = opaque;
+    uint32_t v = s->gpio_reg[addr / 4];
+
+    if (addr == 0x20) {                         /* 0xEA001040: inputs */
+        v = X360_GPIO_READY;
+    }
+    return v;
+}
+
+static void gpio_write(void *opaque, hwaddr addr, uint64_t val,
+                       unsigned size)
+{
+    Xbox360MachineState *s = opaque;
+    uint32_t *out = &s->gpio_reg[0x14 / 4];     /* the output pins */
+
+    switch (addr) {
+    case 0x14:                                  /* 0xEA001034: set */
+        *out |= val;
+        break;
+    case 0x18:                                  /* 0xEA001038: clear */
+        *out &= ~(uint32_t)val;
+        break;
+    case 0x20:                                  /* inputs: read-only */
+        break;
+    default:
+        s->gpio_reg[addr / 4] = val;
+    }
+}
+
+static const MemoryRegionOps gpio_ops = {
+    .read = gpio_read,
+    .write = gpio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
 
 static const MemoryRegionOps smcctl_ops = {
     .read = smcctl_read,
@@ -3655,6 +3757,29 @@ static bool edram_write(Xbox360MachineState *s, hwaddr addr, uint32_t v)
  * (EDRAM / memory controller training at boot) take it.
  * X360_GPU_LOCKED=1: the whole region under the BQL again.
  */
+/*
+ * On a Corona, Xenos 0x15e0 / 0x15e8 are an index / data pair: CB_B
+ * 13121's HWINIT script writes a register number to 0x15e0 and then
+ * reads, modifies and writes 0x15e8, and at the end checks bit 5 of
+ * register 6 (0 = success).  Registers never written read as 0.
+ */
+static uint32_t *x360_gpu_ind(Xbox360MachineState *s, bool create)
+{
+    uint32_t key = s->gpu[0x15e0 / 4];
+
+    for (uint32_t i = 0; i < s->gpu_ind_n; i++) {
+        if (s->gpu_ind_key[i] == key) {
+            return &s->gpu_ind_val[i];
+        }
+    }
+    if (!create || s->gpu_ind_n == ARRAY_SIZE(s->gpu_ind_key)) {
+        return NULL;
+    }
+    s->gpu_ind_key[s->gpu_ind_n] = key;
+    s->gpu_ind_val[s->gpu_ind_n] = 0;
+    return &s->gpu_ind_val[s->gpu_ind_n++];
+}
+
 static uint64_t gpu_read(void *opaque, hwaddr addr, unsigned size)
 {
     Xbox360MachineState *s = opaque;
@@ -3689,6 +3814,24 @@ static uint64_t gpu_read(void *opaque, hwaddr addr, unsigned size)
     }
     case 0x281c:            /* status: idle/ready */
         v |= 2;
+        break;
+    case 0x15e8:
+        if (s->board == &x360_boards[X360_CORONA]) {
+            uint32_t *r = x360_gpu_ind(s, false);
+            v = r ? *r : 0;
+        }
+        break;
+    case 0x15ec:
+        /*
+         * Corona handshake: CB_B 13121's HWINIT script writes the GPU ID
+         * to 0x15e0, its family (5) to 0x15e4 and to bits 8-11 of 0x15ec,
+         * then halts unless those bits (read with lwbrx) read back as 4.
+         * The hardware's side of this is not known; answer 4.  Bits 8-11
+         * of the little-endian value are bits 16-19 here.
+         */
+        if (s->board == &x360_boards[X360_CORONA]) {
+            v = (v & ~0x000f0000u) | 0x00040000u;
+        }
         break;
     case 0x20a8:            /* memory controller: 0x2028 field readback */
     case 0x21a8: {
@@ -3824,6 +3967,12 @@ static void gpu_write_locked(void *opaque, hwaddr addr, uint64_t val,
 
 
     edram_write(s, addr, val);
+    if (addr == 0x15e8 && s->board == &x360_boards[X360_CORONA]) {
+        uint32_t *r = x360_gpu_ind(s, true);
+        if (r) {
+            *r = val;
+        }
+    }
     if (addr / 4 >= XREG_SCRATCH_REG0 && addr / 4 < XREG_SCRATCH_REG0 + 8) {
         xe_reg_write(s, addr / 4, val);
     }
@@ -4570,6 +4719,10 @@ static void post_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     Xbox360MachineState *s = opaque;
     uint8_t code = size == 8 ? val >> 56 : val >> ((size - 1) * 8);
 
+    if (code == 0x40) {
+        /* CD's entry; Corona's CB_B enters it without the CTRL write */
+        x360_patch_cd_sigverify(s);
+    }
     if (code == 0x70 && s->rsa_bypass && !s->xsm3_patched) {
         x360_patch_xsm3(s);
     }
@@ -5530,21 +5683,68 @@ static const MemoryRegionOps post_ops = {
 
 /*
  * Emulated reset glitch.  CB_A decrypts CB_B with the CPU key from the
- * fuses, SHA-1s it and compares against the hash it carries
- * ("addi r4,r31,<off>; bl memcmp; mr r29,r3").  The result is checked
+ * fuses, SHA-1s it and compares against the hash it carries: "addi
+ * r4,r31,<off>; bl memcmp; mr r29,r3" in the Falcon/Jasper CBs, "li r5,20;
+ * addi r3,r1,<sp>; addi r4,r27,<off>; bl memcmp" in Corona CB 13121 (the
+ * base register holds CB_A's address in both).  The result is checked
  * several times and folded into CB_A's jump target, so instead of forcing
  * the compare we store CB_B's real hash where CB_A looks for it.  That
  * has the effect an RGH chip has on hardware: CB_A runs a CB_B it would
  * otherwise reject.
  */
+/*
+ * The rotating checksum Corona CB_A 13121 hashes CB_B with (its routine at
+ * 0x938): over big-endian 64-bit words, s[1] gains each word with the
+ * carry into s[0] and is rotated left 29; s[3] loses it with a borrow
+ * (s[3] > word afterwards) out of s[2] and is rotated left 31.  The digest
+ * is SHA-1 over the sum twice, the inputs, and the inverted sum twice.
+ */
+static void x360_rotsum(uint64_t sum[4], const uint8_t *p, size_t qwords)
+{
+    for (size_t i = 0; i < qwords; i++) {
+        uint64_t x = ldq_be_p(p + i * 8);
+        uint64_t a = sum[1] + x;
+
+        sum[0] += a < x;
+        sum[3] -= x;
+        sum[2] -= sum[3] > x;
+        sum[1] = rol64(a, 29);
+        sum[3] = rol64(sum[3], 31);
+    }
+}
+
+static bool x360_rotsum_sha(const uint8_t *in1, size_t len1,
+                            const uint8_t *in2, size_t len2, uint8_t **sha,
+                            size_t *slen)
+{
+    uint64_t sum[4] = { 0 };
+    uint8_t rs[32], inv[32];
+    struct iovec iov[6];
+
+    x360_rotsum(sum, in1, len1 / 8);
+    x360_rotsum(sum, in2, len2 / 8);
+    for (int i = 0; i < 4; i++) {
+        stq_be_p(rs + i * 8, sum[i]);
+        stq_be_p(inv + i * 8, ~sum[i]);
+    }
+    iov[0] = (struct iovec) { rs, 32 };
+    iov[1] = (struct iovec) { rs, 32 };
+    iov[2] = (struct iovec) { (void *)in1, len1 };
+    iov[3] = (struct iovec) { (void *)in2, len2 };
+    iov[4] = (struct iovec) { inv, 32 };
+    iov[5] = (struct iovec) { inv, 32 };
+    return qcrypto_hash_bytesv(QCRYPTO_HASH_ALGO_SHA1, iov, 6, sha, slen,
+                               &error_fatal) == 0;
+}
+
 static bool x360_glitch_cbb(Xbox360MachineState *s, uint8_t *cba,
                             uint32_t asize, uint32_t cb_off)
 {
     uint32_t hoff = 0, boff = cb_off + asize, bsize;
     uint8_t msg[48], cpukey[16];
-    g_autoptr(QCryptoHmac) hmac = NULL;
-    g_autofree uint8_t *kb = NULL, *cbb = NULL, *sha = NULL;
-    size_t klen, slen;
+    g_autofree uint8_t *cbb = NULL, *sha = NULL;
+    size_t slen, best = 0;
+    bool with_hdr = false;
     struct iovec iov[2];
 
     for (uint32_t i = 0; i + 12 <= asize; i += 4) {
@@ -5553,6 +5753,21 @@ static bool x360_glitch_cbb(Xbox360MachineState *s, uint8_t *cba,
             ldl_be_p(cba + i + 8) == 0x7c7d1b78) {
             hoff = ldl_be_p(cba + i) & 0xffff;
             break;
+        }
+    }
+    for (uint32_t i = 0; !hoff && i + 16 <= asize; i += 4) {
+        /* li r5,20, then within two instructions addi r4,rB,off; bl */
+        if (ldl_be_p(cba + i) != 0x38a00014) {
+            continue;
+        }
+        for (uint32_t j = i + 4; j <= i + 8; j += 4) {
+            uint32_t w = ldl_be_p(cba + j);
+            unsigned ra = (w >> 16) & 31;
+            if ((w & 0xffe00000) == 0x38800000 && ra > 1 &&
+                (ldl_be_p(cba + j + 4) & 0xfc000003) == 0x48000001) {
+                hoff = w & 0xffff;
+                break;
+            }
         }
     }
     if (!hoff || hoff + 20 > asize || boff + 0x140 > s->nand_size) {
@@ -5570,29 +5785,69 @@ static bool x360_glitch_cbb(Xbox360MachineState *s, uint8_t *cba,
     memcpy(msg + 32, cba, 16);                       /* CB_A header */
     msg[32 + 6] = msg[32 + 7] = 0;                   /* flags cleared */
 
-    hmac = qcrypto_hmac_new(QCRYPTO_HASH_ALGO_SHA1, cba + 0x10, 16,
-                            &error_fatal);
-    if (qcrypto_hmac_bytes(hmac, (const char *)msg, sizeof(msg), &kb, &klen,
-                           &error_fatal) < 0) {
+    /*
+     * CB_B's RC4 key is HMAC-SHA1(CB_A's key, salt | CPU key | CB_A header
+     * without flags) in the Falcon/Jasper CBs, and HMAC-SHA1(CB_A's key,
+     * salt | CPU key) in Corona CB 13121.  Use the one that decrypts CB_B
+     * to code rather than noise: plaintext has far more zero bytes than
+     * RC4 output (about 1 in 256).
+     */
+    for (int v = 0; v < 2; v++) {
+        g_autoptr(QCryptoHmac) hmac = NULL;
+        g_autofree uint8_t *kb = NULL, *p = NULL;
+        size_t klen, zeros = 0;
+
+        hmac = qcrypto_hmac_new(QCRYPTO_HASH_ALGO_SHA1, cba + 0x10, 16,
+                                &error_fatal);
+        if (qcrypto_hmac_bytes(hmac, (const char *)msg, v ? 48 : 32, &kb,
+                               &klen, &error_fatal) < 0) {
+            return false;
+        }
+        p = g_memdup2(s->nand_data + boff, bsize);
+        rc4(kb, 16, p + 0x20, bsize - 0x20);
+        for (uint32_t i = 0x140; i < bsize; i++) {
+            zeros += !p[i];
+        }
+        if (!cbb || zeros > best) {
+            best = zeros;
+            with_hdr = v;
+            g_free(cbb);
+            cbb = g_steal_pointer(&p);
+        }
+    }
+    if (best * 64 < bsize - 0x140) {
+        warn_report("xbox360: glitch: CB_B does not decrypt to code with "
+                    "either key; check the CPU key");
+    }
+
+    /*
+     * Both hash CB_B's first 16 bytes and everything from 0x140: the CBs
+     * that mix CB_A's header into the key with plain SHA-1, CB 13121
+     * (salt and CPU key only) with the rotating checksum.
+     */
+    if (with_hdr) {
+        iov[0].iov_base = cbb;
+        iov[0].iov_len = 16;
+        iov[1].iov_base = cbb + 0x140;
+        iov[1].iov_len = bsize - 0x140;
+        if (qcrypto_hash_bytesv(QCRYPTO_HASH_ALGO_SHA1, iov, 2, &sha, &slen,
+                                &error_fatal) < 0) {
+            return false;
+        }
+    } else if (!x360_rotsum_sha(cbb, 16, cbb + 0x140, bsize - 0x140, &sha,
+                                &slen)) {
         return false;
     }
-    cbb = g_memdup2(s->nand_data + boff, bsize);
-    rc4(kb, 16, cbb + 0x20, bsize - 0x20);
-
-    iov[0].iov_base = cbb;
-    iov[0].iov_len = 16;
-    iov[1].iov_base = cbb + 0x140;
-    iov[1].iov_len = bsize - 0x140;
-    if (qcrypto_hash_bytesv(QCRYPTO_HASH_ALGO_SHA1, iov, 2, &sha, &slen,
-                            &error_fatal) < 0 || slen != 20) {
+    if (slen != 20) {
         return false;
     }
     if (memcmp(cba + hoff, sha, 20) == 0) {
         info_report("xbox360: glitch: CB_B hash already matches");
     } else {
         memcpy(cba + hoff, sha, 20);
-        info_report("xbox360: glitch: CB_B (build %u) hash written to "
-                    "CB_A+0x%x", lduw_be_p(cbb + 2), hoff);
+        info_report("xbox360: glitch: CB_B (build %u, key from salt and CPU "
+                    "key%s) hash written to CB_A+0x%x", lduw_be_p(cbb + 2),
+                    with_hdr ? " and CB_A header" : "", hoff);
     }
     return true;
 }
@@ -5737,6 +5992,7 @@ static void xbox360_reset(void *opaque)
     s->last_post = 0;
     s->cpuspeed_val = 0x382c00000000b001ULL;    /* full speed (ratio 1) */
     memset(s->gpu, 0, sizeof(s->gpu));
+    s->gpu_ind_n = 0;
     s->gpu[0x0210 / 4] = 9;            /* GPU PLL: 500 MHz */
     s->gpu[0x0284 / 4] = 0x00000007;   /* MEM PLL */
     s->gpu[0x0248 / 4] = 0x00000004;   /* FSB PLL */
@@ -5902,6 +6158,10 @@ static const VMStateDescription vmstate_x360_machine = {
         VMSTATE_UINT32(ir_count, Xbox360MachineState),
         VMSTATE_UINT32(ir_toggle, Xbox360MachineState),
         VMSTATE_UINT32_ARRAY(smc_ana, Xbox360MachineState, 256),
+        VMSTATE_UINT32_ARRAY(gpu_ind_key, Xbox360MachineState, 64),
+        VMSTATE_UINT32_ARRAY(gpu_ind_val, Xbox360MachineState, 64),
+        VMSTATE_UINT32(gpu_ind_n, Xbox360MachineState),
+        VMSTATE_UINT32_ARRAY(gpio_reg, Xbox360MachineState, 12),
         VMSTATE_UINT8_ARRAY(ddc_reg, Xbox360MachineState, 256),
         VMSTATE_UINT16(ddc_pos, Xbox360MachineState),
         VMSTATE_UINT16(ddc_left, Xbox360MachineState),
@@ -6176,6 +6436,12 @@ static void xbox360_init(MachineState *machine)
     memory_region_init_io(&s->smc, NULL, &smc_ops, s, "xbox360.smc", 0x20);
     memory_region_add_subregion(&s->pcispace, X360_SMC_BASE - X360_PCI_BASE,
                                     &s->smc);
+    if (s->board == &x360_boards[X360_CORONA]) {
+        memory_region_init_io(&s->gpio, NULL, &gpio_ops, s, "xbox360.gpio",
+                              0x30);
+        memory_region_add_subregion(&s->pcispace, 0xEA001020 - 0xC0000000,
+                                    &s->gpio);
+    }
     memory_region_init_io(&s->smcctl, NULL, &smcctl_ops, s,
                           "xbox360.smc-ctl", 0x20);
     memory_region_add_subregion(&s->pcispace, 0xEA001050 - 0xC0000000,
