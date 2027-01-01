@@ -69,6 +69,7 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 - Compiled shaders and pipelines are kept in `%LOCALAPPDATA%\Aurora360\shaders`, so they compile once.
 - Guest shaders are translated to HLSL and compiled with DXC the first time they are used. The pixel shader does the render backend's work on the EDRAM through rasterizer ordered views, so blending, depth, stencil and MSAA behave like the Xbox 360's.
 - At every start, test draws and resolves run on the GPU and on the software renderer, and the results are compared (MSAA, which the software renderer does not have, is compared with computed coverage). Anything that does not match stays in software.
+- **Internal resolution** (`X360_D3D12_SCALE=2` or `3`, or "Resolution" in the launcher): draws 2x2 or 3x3 pixels for each of the console's, so the dashboard's 1280x720 picture becomes 2560x1440 or 3840x2160. Shapes and edges get sharper. Text does not: the console draws its letters into small textures first, and those keep their size. The console itself still gets its own resolution in memory. Off by default.
 - Without `X360_GPU=d3d12`, or on a card without ROV support, the software renderer draws everything.
 
 **Tools**
@@ -150,6 +151,8 @@ Every machine option, device and environment variable is in [`docs/system/ppc/xb
 ## Performance
 
 With Direct3D 12 on an RTX 5070 and a Ryzen 7 9800X3D, the dashboard runs at its full 60 fps and the boot animation at about 30 fps. The software renderer ran at about 2 fps when last measured. The CPU runs through QEMU's TCG translator: QEMU-360's fast recompiler (xrec) generates ARM64 code and is not available on x86-64 PCs. GPU shaders are compiled the first time they are ever seen, which shows as stutters, and as a pause of several seconds in the first boot animation.
+
+An internal resolution of 2x or 3x costs the graphics card four or nine times the work. On the RTX 5070, with a game running next to it, the dashboard ran at 57 to 59 fps at 2x and at 47 to 50 at 3x; the last seconds of the boot animation, which are full-screen effects, dropped from about 30 fps to about 17 at 2x.
 
 ## Roadmap
 
