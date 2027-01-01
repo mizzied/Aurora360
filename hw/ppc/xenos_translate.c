@@ -686,6 +686,36 @@ static void emit_exec_body(Tx *t, uint32_t d0)
     }
 }
 
+/* the fetch constants a shader uses */
+static void scan_fetches(Tx *t, unsigned ncf)
+{
+    XenosShaderInfo *in = t->info;
+
+    in->tex_mask = 0;
+    in->vfetch = false;
+    for (unsigned c = 0; c < ncf; c++) {
+        uint32_t d0, d1;
+        cf_decode(t->code, c, &d0, &d1);
+        unsigned opc = (d1 >> 12) & 0xf;
+        if (!((opc >= 1 && opc <= 6) || opc == 13 || opc == 14)) {
+            continue;
+        }
+        unsigned addr = d0 & 0xfff, count = (d0 >> 12) & 7,
+                 seq = (d0 >> 16) & 0xfff;
+        for (unsigned i = 0; i < count && addr + i < t->nslots; i++) {
+            const uint32_t *w = &t->code[(addr + i) * 3];
+            if (!((seq >> (i * 2)) & 1)) {
+                continue;
+            }
+            if ((w[0] & 0x1f) == 0) {
+                in->vfetch = true;
+            } else if ((w[0] & 0x1f) == 1) {
+                in->tex_mask |= 1u << ((w[0] >> 20) & 0x1f);
+            }
+        }
+    }
+}
+
 /* collect the (slot, filter) pairs of a pixel shader's texture fetches */
 static void scan_textures(Tx *t, unsigned ncf)
 {
@@ -914,6 +944,7 @@ static char *translate(const uint32_t *code, unsigned ndwords, bool pixel,
     bool complex;
     unsigned ncf = cf_count(code, tx.nslots, &complex);
 
+    scan_fetches(t, ncf);
     scan_textures(t, ncf);
     tx.mx = scan_memexport(code, tx.nslots, ncf, NULL) != 0;
 

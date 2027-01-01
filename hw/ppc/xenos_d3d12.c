@@ -6,9 +6,10 @@
  * guest memory without a copy: guest RAM (one VirtualAlloc allocation) is
  * opened as a D3D12 heap with ID3D12Device3::OpenExistingHeapFromAddress
  * and a buffer is placed over it, so resolves land in guest RAM.  On a
- * discrete GPU that memory is reached over PCIe; a VRAM mirror kept
- * coherent through the dirty log (Xenia's approach) is a later
- * optimisation.  The EDRAM, which every pixel reads and writes, lives in
+ * discrete GPU that memory is reached over PCIe, so the textures pixel
+ * shaders read come from a mirror in VRAM, to which the pages they use
+ * are copied when the write tracking in xbox360.c says they changed
+ * (X360_D3D12_MIRROR=0: read guest RAM directly).  The EDRAM, which every pixel reads and writes, lives in
  * VRAM and is copied to and from g->edram when the CPU needs it (software
  * draws, captures, snapshots); X360_D3D12_EDRAM=host keeps it in host
  * memory too.
@@ -16,14 +17,17 @@
  * Status: resolves, clears and draws run on the GPU, from the HLSL port of
  * the shader library (xenos_common.hlsl) and an HLSL dialect of the
  * shader translator; draws it cannot do yet go to the software renderer,
- * which syncs first.  Synchronisation is conservative: anything the guest
- * can observe (CP memory writes, interrupts, software draws) waits for
- * the GPU.  At start self-tests compare GPU resolves and draws with the
+ * which syncs first.  Fences, interrupts and cache flushes the guest asks
+ * the command processor for take effect when the GPU has done the work
+ * before them, from a thread that follows the D3D12 fence, without
+ * holding up the command processor (X360_D3D12_ASYNC=0: wait instead).  At start self-tests compare GPU resolves and draws with the
  * software renderer on synthetic EDRAM; what fails stays in software.
  *
  * X360_GPU=d3d12 turns the backend on (X360_GPU=soft or unset: off).
  * X360_D3D12_DRAW=0 keeps draws in software, X360_D3D12_RESOLVE=0 both.
  * X360_HLSLDUMP=<dir> keeps the translated guest shaders.
+ * X360_SHADER_CACHE=<dir> says where compiled shaders and pipelines are
+ * kept between runs (default %LOCALAPPDATA%\Aurora360\shaders; 0: off).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -36,6 +40,13 @@
 #include "qemu/error-report.h"
 #include "qemu/thread.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
+#include "qemu/notify.h"
+#include "qemu/rcu.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
+#include "exec/cpu-common.h"
+#include "system/system.h"
 #include "xenos_gpu.h"
 #include "xenos_metal.h"
 #include "xenos_translate.h"
@@ -66,6 +77,7 @@ typedef struct PendingDraw {
     unsigned nverts;                /* assembled triangle corners */
     ID3D12PipelineState *vs, *ps;
     D3D12_RECT sc;
+    bool mirror;                    /* its textures are in ram_vram */
 } PendingDraw;
 
 /* a guest pixel shader: DXIL, and its pipelines by (MSAA, depth clamp) */
@@ -84,12 +96,20 @@ typedef struct PsEntry {
 #define VTX_RING        (64u << 20)     /* post-VS vertices */
 #define IMM_RING        (16u << 20)     /* immediate indices, corner tables */
 #define RT_SIZE         8192
-#define NALLOC          4               /* command allocators in rotation */
+#define NALLOC          16              /* command allocators in rotation */
 
 /* parameters of the base root signature (XE_BASE_RS) */
 enum { RP_ARGS, RP_RAM, RP_EDRAM, RP_ST, RP_WRITES, RP_NWRITES };
 /* parameters of the draw root signature (XE_DRAW_RS) */
 enum { RD_DRAW, RD_RAM, RD_EDRAM, RD_ST, RD_PV, RD_IMM };
+/* something to do once the GPU has passed a fence value */
+typedef struct XeAfter {
+    uint64_t fence;
+    void (*fn)(void *opaque);       /* NULL: a guest memory write */
+    void *opaque;
+    uint32_t addr, val;
+} XeAfter;
+
 /* why a draw went to the software renderer */
 enum { SW_PRIM, SW_MEMEXPORT, SW_SHADER, SW_SPACE };
 
@@ -116,6 +136,28 @@ static struct {
     ID3D12Resource *edram_vram;     /* NULL: edram is edram_host */
     bool edram_cpu;                 /* g->edram is newer than edram_vram */
     uint64_t n_edram_copies;
+    /* the mirror of guest RAM; mir_epoch[page]: when copied, 0 = never */
+    ID3D12Resource *ram_vram;
+    uint32_t *mir_epoch;
+    GArray *mir_copies;             /* uint32_t (page, count) pairs to copy */
+    uint64_t mir_bytes;
+    D3D12_RESOURCE_STATES ram_state, mir_state;     /* in the open list */
+    /* work for the after thread: recorded, then queued by submit() */
+    bool async;
+    GArray *after;                  /* XeAfter, not submitted yet */
+    QemuMutex aq_lock;
+    QemuCond aq_cond;
+    GQueue aq;                      /* XeAfter *, in order */
+    bool aq_busy;
+    /* compiled shaders on disk */
+    char *cache_dir;                /* NULL: off */
+    ID3D12Device1 *dev1;
+    ID3D12PipelineLibrary *lib;
+    void *lib_data;                 /* must outlive lib */
+    bool lib_dirty;
+    int64_t lib_stored;             /* when the last pipeline was added */
+    Notifier exit;
+    uint64_t sync_ns, pso_ns, n_cached;
     uint8_t *ram_ptr;
     size_t ram_size;
     /* register snapshots (upload heap, persistently mapped) */
@@ -309,8 +351,103 @@ static bool list_open(void)
     }
     d.next_alloc = (i + 1) % NALLOC;
     d.alloc_fence[i] = UINT64_MAX;      /* in use until submitted */
+    d.ram_state = d.mir_state = D3D12_RESOURCE_STATE_COMMON;
     d.open = true;
     return true;
+}
+
+/*
+ * Put a buffer in a state in the open list.  Buffers are back in COMMON at
+ * the start of every list and are promoted by their first use in it.
+ */
+static void buffer_state(ID3D12Resource *r, D3D12_RESOURCE_STATES *cur,
+                         D3D12_RESOURCE_STATES want)
+{
+    if (*cur != want && *cur != D3D12_RESOURCE_STATE_COMMON) {
+        D3D12_RESOURCE_BARRIER b = {
+            .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {
+                .pResource = r,
+                .Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                .StateBefore = *cur, .StateAfter = want,
+            },
+        };
+        ID3D12GraphicsCommandList_ResourceBarrier(d.cl, 1, &b);
+    }
+    *cur = want;
+}
+
+/*
+ * What the guest may see of the GPU's progress: memory writes (fences, the
+ * read pointer), interrupts and the end of cache flushes.  They are
+ * recorded in order, get the fence value of the next submission, and a
+ * thread carries them out when the GPU has passed it, so everything the
+ * GPU wrote before is in guest RAM by then.
+ */
+static void after_run(XeAfter *a)
+{
+    if (a->fn) {
+        a->fn(a->opaque);
+    } else {
+        stl_le_phys(&address_space_memory, a->addr, a->val);
+    }
+    g_free(a);
+}
+
+static void *after_thread(void *arg)
+{
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+
+    rcu_register_thread();
+    for (;;) {
+        XeAfter *a;
+
+        qemu_mutex_lock(&d.aq_lock);
+        d.aq_busy = false;
+        qemu_cond_broadcast(&d.aq_cond);
+        while (g_queue_is_empty(&d.aq)) {
+            qemu_cond_wait(&d.aq_cond, &d.aq_lock);
+        }
+        a = g_queue_pop_head(&d.aq);
+        d.aq_busy = true;
+        qemu_mutex_unlock(&d.aq_lock);
+        if (ID3D12Fence_GetCompletedValue(d.fence) < a->fence) {
+            ID3D12Fence_SetEventOnCompletion(d.fence, a->fence, ev);
+            WaitForSingleObject(ev, INFINITE);
+        }
+        after_run(a);
+    }
+    return NULL;
+}
+
+/* everything queued has been carried out; not with the BQL held */
+static void after_drain(void)
+{
+    if (!d.async || bql_locked()) {
+        return;                     /* an interrupt would need the BQL */
+    }
+    qemu_mutex_lock(&d.aq_lock);
+    while (d.aq_busy || !g_queue_is_empty(&d.aq)) {
+        qemu_cond_wait(&d.aq_cond, &d.aq_lock);
+    }
+    qemu_mutex_unlock(&d.aq_lock);
+}
+
+/* hand what was recorded to the thread; the GPU will pass fence_val */
+static void after_submit(void)
+{
+    if (!d.after || !d.after->len || d.npend) {
+        return;                     /* (not before the draws it follows) */
+    }
+    qemu_mutex_lock(&d.aq_lock);
+    for (unsigned i = 0; i < d.after->len; i++) {
+        XeAfter *a = g_memdup2(&g_array_index(d.after, XeAfter, i), sizeof(*a));
+        a->fence = d.fence_val;
+        g_queue_push_tail(&d.aq, a);
+    }
+    qemu_cond_broadcast(&d.aq_cond);
+    qemu_mutex_unlock(&d.aq_lock);
+    g_array_set_size(d.after, 0);
 }
 
 /* submit what was recorded, without waiting */
@@ -320,17 +457,20 @@ static void submit(void)
     unsigned i = (d.next_alloc + NALLOC - 1) % NALLOC;
 
     if (!d.open) {
+        after_submit();             /* due when the last list is done */
         return;
     }
     d.open = false;
     if (D3D_FAIL(ID3D12GraphicsCommandList_Close(d.cl), "list Close")) {
         d.alloc_fence[i] = 0;
+        after_submit();
         return;
     }
     ID3D12CommandQueue_ExecuteCommandLists(d.q, 1, lists);
     ID3D12CommandQueue_Signal(d.q, d.fence, ++d.fence_val);
     d.alloc_fence[i] = d.fence_val;
     d.pending = true;
+    after_submit();
 }
 
 static void flush_draws(void);
@@ -341,9 +481,11 @@ static void wait_idle(void)
     flush_draws();
     submit();
     if (d.pending) {
+        int64_t t0 = get_clock();
         wait_value(d.fence_val);
         d.pending = false;
         d.n_syncs++;
+        d.sync_ns += get_clock() - t0;
     }
     d.st_used = 0;
     d.have_last_st = false;
@@ -436,6 +578,138 @@ static bool open_host_memory(void *p, size_t size, const char *what,
                                                (void **)res);
     }
     return !D3D_FAIL(hr, what);
+}
+
+/* ------------------------------------------------------------------ */
+/* the mirror of guest RAM in VRAM                                     */
+
+static void mirror_init(void)
+{
+    const char *e = getenv("X360_D3D12_MIRROR");
+    D3D12_HEAP_PROPERTIES hp = { .Type = D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC rd = {
+        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+        .Width = d.ram_size, .Height = 1, .DepthOrArraySize = 1,
+        .MipLevels = 1, .SampleDesc.Count = 1,
+        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+
+    if ((e && !atoi(e)) || !x360_ram_tracks_cpu() ||
+        D3D_FAIL(ID3D12Device_CreateCommittedResource(
+                     d.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                     D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
+                     (void **)&d.ram_vram), "guest RAM mirror")) {
+        d.ram_vram = NULL;
+        return;
+    }
+    d.mir_epoch = g_new0(uint32_t, d.ram_size >> 12);
+    d.mir_copies = g_array_new(false, false, 2 * sizeof(uint32_t));
+}
+
+/*
+ * Make [addr, addr + len) current in the mirror for the next batch: list
+ * the pages written since they were last copied.  As with the texture
+ * cache on Metal, what counts as written is what the GPU wrote, the ranges
+ * the guest made coherent, and the CPU's writes as of the last frame.
+ */
+static bool mirror_range(uint32_t addr, uint64_t len)
+{
+    uint32_t now = x360_ram_epoch_now(), newest, p1;
+
+    if (!len || len > 64u << 20 || addr + len > d.ram_size) {
+        return false;
+    }
+    newest = x360_ram_written_epoch(addr, len);
+    p1 = (addr + len - 1) >> 12;
+    for (uint32_t p = addr >> 12; p <= p1; p++) {
+        uint32_t have = d.mir_epoch[p], run[2] = { p, 1 }, *last;
+
+        if (have && (have >= newest ||
+                     x360_ram_written_epoch(p << 12, 4096) <= have)) {
+            continue;
+        }
+        d.mir_epoch[p] = now;
+        last = d.mir_copies->len ?
+               &g_array_index(d.mir_copies, uint32_t,
+                              (d.mir_copies->len - 1) * 2) : NULL;
+        if (last && last[0] + last[1] == p) {
+            last[1]++;
+        } else {
+            g_array_append_val(d.mir_copies, run);
+        }
+    }
+    return true;
+}
+
+/* bytes of guest memory a texture's base level covers (as xenos_metal.m) */
+static uint64_t tex_src_bytes(const uint32_t *f)
+{
+    unsigned fmt = f[1] & 0x3f, dim = (f[5] >> 9) & 3, lb = 2;
+    bool block = false;
+    uint64_t w, h, n = 1, pitch = ((f[0] >> 22) & 0x1ff) * 32;
+
+    if (dim == 2) {
+        w = (f[2] & 0x7ff) + 1;
+        h = ((f[2] >> 11) & 0x7ff) + 1;
+        n = (((f[2] >> 22) & 0x3ff) + 1 + 3) & ~3ull;
+    } else {
+        w = (f[2] & 0x1fff) + 1;
+        h = ((f[2] >> 13) & 0x1fff) + 1;
+    }
+    switch (fmt) {
+    case 18: case 51: case 58: case 59: case 60: block = true; lb = 3; break;
+    case 19: case 20: case 49: case 52: case 53: block = true; lb = 4; break;
+    case 0: case 1: case 2: case 8: case 9: lb = 0; break;
+    case 3: case 4: case 5: case 10: case 11: case 13: case 15: case 24:
+    case 27: case 30: lb = 1; break;
+    case 26: case 29: case 32: case 34: case 37: lb = 3; break;
+    case 35: case 38: lb = 4; break;
+    case 57: case 61: case 62: case 63: return 0;       /* not known */
+    }
+    w = MAX(w, pitch);
+    if (block) {
+        w = (w + 3) / 4;
+        h = (h + 3) / 4;
+    }
+    w = (w + 31) & ~31ull;
+    h = (h + 31) & ~31ull;
+    if (dim == 3) {
+        return ((((w * h) << lb) + 4095) & ~4095ull) * 6;
+    }
+    return (w * h * n) << lb;
+}
+
+/* can the pixel shader read everything it fetches from the mirror? */
+static bool mirror_textures(const uint32_t *R, const XenosShaderInfo *info)
+{
+    bool ok = d.ram_vram && !info->vfetch;
+
+    for (uint32_t m = info->tex_mask; m && ok; m &= m - 1) {
+        const uint32_t *f = &R[0x4800 + ctz32(m) * 6];
+        ok = mirror_range(f[1] & 0x1ffff000, tex_src_bytes(f));
+    }
+    return ok;
+}
+
+/* record the copies; the list is open */
+static void mirror_copy(void)
+{
+    if (!d.ram_vram || !d.mir_copies->len) {
+        return;
+    }
+    uav_barrier();                  /* after the resolves that wrote them */
+    buffer_state(d.ram, &d.ram_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    buffer_state(d.ram_vram, &d.mir_state, D3D12_RESOURCE_STATE_COPY_DEST);
+    for (unsigned i = 0; i < d.mir_copies->len; i++) {
+        uint32_t *r = &g_array_index(d.mir_copies, uint32_t, i * 2);
+        uint64_t at = (uint64_t)r[0] << 12, n = (uint64_t)r[1] << 12;
+
+        ID3D12GraphicsCommandList_CopyBufferRegion(d.cl, d.ram_vram, at,
+                                                   d.ram, at, n);
+        d.mir_bytes += n;
+    }
+    g_array_set_size(d.mir_copies, 0);
 }
 
 /*
@@ -643,14 +917,167 @@ out:
 /* ------------------------------------------------------------------ */
 /* shaders                                                             */
 
+/* ------------------------------------------------------------------ */
+/* compiled shaders on disk                                            */
+
+/* X360_SHADER_CACHE, or %LOCALAPPDATA%\Aurora360\shaders */
+static void cache_init(void)
+{
+    const char *e = g_getenv("X360_SHADER_CACHE");
+    const char *local = g_getenv("LOCALAPPDATA");
+    char *dir = NULL;
+
+    if (e && *e) {
+        dir = strcmp(e, "0") ? g_strdup(e) : NULL;
+    } else if (local && *local) {
+        dir = g_build_filename(local, "Aurora360", "shaders", NULL);
+    }
+    if (dir && g_mkdir_with_parents(dir, 0700) < 0) {
+        g_clear_pointer(&dir, g_free);
+    }
+    d.cache_dir = dir;
+}
+
+/*
+ * xenos_dxc_compile through the disk cache: a DXIL container per source,
+ * entry point, profile, defines and DXC, named after their hash.
+ */
+static void *cached_compile(const char *src, size_t len, const char *entry,
+                            const char *profile, const char *const *defs,
+                            unsigned ndefs, size_t *size, char **err)
+{
+    g_autofree char *path = NULL;
+    gchar *data = NULL;
+    gsize n = 0;
+    void *blob;
+
+    if (d.cache_dir) {
+        GChecksum *c = g_checksum_new(G_CHECKSUM_SHA1);
+        g_autofree char *name = NULL;
+
+        g_checksum_update(c, (const guchar *)d.dxc_dir, strlen(d.dxc_dir) + 1);
+        g_checksum_update(c, (const guchar *)entry, strlen(entry) + 1);
+        g_checksum_update(c, (const guchar *)profile, strlen(profile) + 1);
+        for (unsigned i = 0; i < ndefs; i++) {
+            g_checksum_update(c, (const guchar *)defs[i], strlen(defs[i]) + 1);
+        }
+        g_checksum_update(c, (const guchar *)src, len);
+        name = g_strconcat(g_checksum_get_string(c), ".dxil", NULL);
+        path = g_build_filename(d.cache_dir, name, NULL);
+        g_checksum_free(c);
+        /* a DXBC container: its size is at offset 24 */
+        if (g_file_get_contents(path, &data, &n, NULL)) {
+            if (n > 32 && !memcmp(data, "DXBC", 4) && ldl_le_p(data + 24) == n) {
+                blob = malloc(n);
+                memcpy(blob, data, n);
+                g_free(data);
+                *size = n;
+                d.n_cached++;
+                return blob;
+            }
+            g_free(data);
+        }
+    }
+    blob = xenos_dxc_compile(src, len, entry, profile, defs, ndefs, size, err);
+    if (blob && path) {
+        g_file_set_contents(path, blob, *size, NULL);
+    }
+    return blob;
+}
+
+/*
+ * The driver's part of the work: a D3D12 pipeline library.  The runtime
+ * refuses one made by another driver or GPU; then a new one is started.
+ */
+static void lib_init(void)
+{
+    g_autofree char *path = NULL;
+    gchar *data = NULL;
+    gsize n = 0;
+
+    if (!d.cache_dir ||
+        FAILED(ID3D12Device_QueryInterface(d.dev, &IID_ID3D12Device1,
+                                           (void **)&d.dev1))) {
+        return;
+    }
+    path = g_build_filename(d.cache_dir, "pipelines.bin", NULL);
+    if (g_file_get_contents(path, &data, &n, NULL) &&
+        SUCCEEDED(ID3D12Device1_CreatePipelineLibrary(
+                      d.dev1, data, n, &IID_ID3D12PipelineLibrary,
+                      (void **)&d.lib))) {
+        d.lib_data = data;
+        return;
+    }
+    g_free(data);
+    d.lib = NULL;
+    if (FAILED(ID3D12Device1_CreatePipelineLibrary(
+                   d.dev1, NULL, 0, &IID_ID3D12PipelineLibrary,
+                   (void **)&d.lib))) {
+        d.lib = NULL;
+    }
+}
+
+static void lib_save(void)
+{
+    g_autofree char *path = NULL;
+    g_autofree void *buf = NULL;
+    size_t n;
+
+    if (!d.lib || !d.lib_dirty) {
+        return;
+    }
+    d.lib_dirty = false;
+    n = ID3D12PipelineLibrary_GetSerializedSize(d.lib);
+    buf = g_malloc(n);
+    if (SUCCEEDED(ID3D12PipelineLibrary_Serialize(d.lib, buf, n))) {
+        path = g_build_filename(d.cache_dir, "pipelines.bin", NULL);
+        g_file_set_contents(path, buf, n, NULL);
+    }
+}
+
+static void lib_exit(Notifier *n, void *data)
+{
+    qemu_rec_mutex_lock(&d.lock);
+    lib_save();
+    qemu_rec_mutex_unlock(&d.lock);
+}
+
+/* a pipeline's name: the hash of its shaders, and what else varies */
+static void lib_name(wchar_t out[48], const void *a, size_t alen,
+                     const void *b, size_t blen, unsigned variant)
+{
+    GChecksum *c = g_checksum_new(G_CHECKSUM_SHA1);
+    const char *s;
+    int i;
+
+    g_checksum_update(c, a, alen);
+    g_checksum_update(c, b, blen);
+    s = g_checksum_get_string(c);
+    for (i = 0; s[i]; i++) {
+        out[i] = s[i];
+    }
+    out[i++] = L'-';
+    out[i++] = L'0' + variant;
+    out[i] = 0;
+    g_checksum_free(c);
+}
+
+static void lib_store(const wchar_t *name, ID3D12PipelineState *pso)
+{
+    if (d.lib &&
+        SUCCEEDED(ID3D12PipelineLibrary_StorePipeline(d.lib, name, pso))) {
+        d.lib_dirty = true;
+        d.lib_stored = get_clock();
+    }
+}
 /* compile an entry point of the shared library; NULL on error (reported) */
 static void *compile_hlsl(const char *entry, const char *profile,
                           const char *const *defs, unsigned ndefs,
                           size_t *size)
 {
     char *err = NULL;
-    void *blob = xenos_dxc_compile(common_hlsl, sizeof(common_hlsl) - 1,
-                                   entry, profile, defs, ndefs, size, &err);
+    void *blob = cached_compile(common_hlsl, sizeof(common_hlsl) - 1,
+                                entry, profile, defs, ndefs, size, &err);
 
     if (!blob) {
         error_report("xenos-d3d12: %s: %s", entry, err ? err : "failed");
@@ -668,12 +1095,22 @@ static ID3D12PipelineState *compute_pso(ID3D12RootSignature *rs,
         .CS = { blob, size },
     };
     ID3D12PipelineState *pso = NULL;
+    int64_t t0 = get_clock();
+    wchar_t name[48];
 
-    if (D3D_FAIL(ID3D12Device_CreateComputePipelineState(
-                     d.dev, &pd, &IID_ID3D12PipelineState, (void **)&pso),
-                 what)) {
-        return NULL;
+    lib_name(name, blob, size, "", 0, 0);
+    if (!d.lib || FAILED(ID3D12PipelineLibrary_LoadComputePipeline(
+                             d.lib, name, &pd, &IID_ID3D12PipelineState,
+                             (void **)&pso))) {
+        pso = NULL;
+        if (D3D_FAIL(ID3D12Device_CreateComputePipelineState(
+                         d.dev, &pd, &IID_ID3D12PipelineState, (void **)&pso),
+                     what)) {
+            return NULL;
+        }
+        lib_store(name, pso);
     }
+    d.pso_ns += get_clock() - t0;
     return pso;
 }
 
@@ -786,6 +1223,7 @@ static void record_resolve(XenosGPU *g, int x0, int y0, int x1, int y1,
                                                                stva);
     ID3D12GraphicsCommandList_SetComputeRoot32BitConstant(cl, RP_NWRITES, 0,
                                                           0);
+    buffer_state(d.ram, &d.ram_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     uav_barrier();                      /* after earlier resolves/clears */
     if (copy) {
         unsigned lb = fmt_log_bpb((R[0x231b] >> 7) & 0x3f);
@@ -992,9 +1430,8 @@ static void *compile_guest(const uint32_t *code, unsigned n, bool pixel,
             (uint32_t)hash_code(code, n, 0));
         g_file_set_contents(path, body, -1, NULL);
     }
-    blob = xenos_dxc_compile(src->str, src->len, pixel ? "xe_ps" : "xe_vs",
-                             pixel ? "ps_6_0" : "cs_6_0", defs, nd, size,
-                             &err);
+    blob = cached_compile(src->str, src->len, pixel ? "xe_ps" : "xe_vs",
+                          pixel ? "ps_6_0" : "cs_6_0", defs, nd, size, &err);
     if (!blob) {
         error_report("xenos-d3d12: %s shader %08x: %s",
                      pixel ? "pixel" : "vertex", (uint32_t)hash_code(code, n, 0),
@@ -1063,14 +1500,26 @@ static ID3D12PipelineState *get_ps(XenosGPU *g, unsigned nsamp, bool clamp,
             .NumRenderTargets = 0,          /* the PS writes the EDRAM */
             .SampleDesc.Count = 1,
         };
-        if (D3D_FAIL(ID3D12Device_CreateGraphicsPipelineState(
-                         d.dev, &pd, &IID_ID3D12PipelineState, (void **)pso),
-                     "pixel shader pipeline")) {
+        int64_t t0 = get_clock();
+        wchar_t name[48];
+
+        lib_name(name, e->blob, e->size, d.asm_blob, d.asm_size,
+                 (nsamp > 1) | clamp << 1);
+        if (!d.lib || FAILED(ID3D12PipelineLibrary_LoadGraphicsPipeline(
+                                 d.lib, name, &pd, &IID_ID3D12PipelineState,
+                                 (void **)pso))) {
             *pso = NULL;
-            free(e->blob);
-            e->blob = NULL;                 /* don't try again */
-            return NULL;
+            if (D3D_FAIL(ID3D12Device_CreateGraphicsPipelineState(
+                             d.dev, &pd, &IID_ID3D12PipelineState,
+                             (void **)pso), "pixel shader pipeline")) {
+                *pso = NULL;
+                free(e->blob);
+                e->blob = NULL;             /* don't try again */
+                return NULL;
+            }
+            lib_store(name, *pso);
         }
+        d.pso_ns += get_clock() - t0;
     }
     return *pso;
 }
@@ -1224,7 +1673,8 @@ static unsigned restart_corners(const XeDraw *dd, const uint32_t *imm,
 static void flush_draws(void)
 {
     ID3D12GraphicsCommandList *cl;
-    D3D12_GPU_VIRTUAL_ADDRESS stva, ram, edram, vtx, imm;
+    D3D12_GPU_VIRTUAL_ADDRESS stva, ram, mirror, edram, vtx, imm;
+    bool last = false;
 
     if (!d.npend) {
         return;
@@ -1237,10 +1687,17 @@ static void flush_draws(void)
     cl = d.cl;
     stva = ID3D12Resource_GetGPUVirtualAddress(d.st);
     ram = ID3D12Resource_GetGPUVirtualAddress(d.ram);
+    mirror = d.ram_vram ? ID3D12Resource_GetGPUVirtualAddress(d.ram_vram) : 0;
     edram = ID3D12Resource_GetGPUVirtualAddress(d.edram);
     vtx = ID3D12Resource_GetGPUVirtualAddress(d.vtx);
     imm = ID3D12Resource_GetGPUVirtualAddress(d.imm);
 
+    mirror_copy();
+    buffer_state(d.ram, &d.ram_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (d.ram_vram) {
+        buffer_state(d.ram_vram, &d.mir_state,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
     uav_barrier();                      /* after earlier resolves and draws */
     ID3D12GraphicsCommandList_SetComputeRootSignature(cl, d.draw_rs);
     ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(cl, RD_RAM, ram);
@@ -1275,6 +1732,11 @@ static void flush_draws(void)
         PendingDraw *p = &d.pend[i];
         D3D12_VIEWPORT vp = { 0, 0, p->dd.rt_w, p->dd.rt_h, 0, 1 };
 
+        if (p->mirror != last) {
+            ID3D12GraphicsCommandList_SetGraphicsRootUnorderedAccessView(
+                cl, RD_RAM, p->mirror ? mirror : ram);
+            last = p->mirror;
+        }
         ID3D12GraphicsCommandList_SetPipelineState(cl, p->ps);
         ID3D12GraphicsCommandList_SetGraphicsRoot32BitConstants(
             cl, RD_DRAW, sizeof(p->dd) / 4, &p->dd, 0);
@@ -1440,6 +1902,7 @@ static bool record_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
     if (!(R[0x2200] & 3) && (mode == 5 || !(R[0x2104] & 0xffff))) {
         return true;                        /* writes nothing */
     }
+    p.mirror = mirror_textures(R, info);
     if (d.npend == d.cap) {
         d.cap = d.cap ? d.cap * 2 : 256;
         d.pend = g_renew(PendingDraw, d.pend, d.cap);
@@ -1810,6 +2273,9 @@ bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size)
     info_report("xenos-d3d12: %s, feature level %d.%d, ROV %s, guest RAM "
                 "mapped zero-copy", d.name, d.fl >> 12, (d.fl >> 8) & 0xf,
                 d.rov ? "yes" : "no");
+    cache_init();
+    lib_init();
+    mirror_init();
     if (!base_pipelines() || !share_edram(g) || !snapshot_ring()) {
         error_report("xenos-d3d12: resolves stay in software");
         return false;
@@ -1854,6 +2320,26 @@ bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size)
         d.edram_vram = NULL;
         d.edram = d.edram_host;
     }
+    if (d.ram_vram) {
+        /* the self-tests wrote RAM behind the tracking */
+        memset(d.mir_epoch, 0, (d.ram_size >> 12) * sizeof(uint32_t));
+    }
+    if (d.lib) {
+        d.exit.notify = lib_exit;
+        qemu_add_exit_notifier(&d.exit);
+    }
+    e = getenv("X360_D3D12_ASYNC");
+    if (!(e && !atoi(e)) && !getenv("X360_GPU_MAINLOOP")) {
+        static QemuThread thread;
+
+        d.after = g_array_new(false, false, sizeof(XeAfter));
+        g_queue_init(&d.aq);
+        qemu_mutex_init(&d.aq_lock);
+        qemu_cond_init(&d.aq_cond);
+        d.async = true;
+        qemu_thread_create(&thread, "xenos-fence", after_thread, NULL,
+                           QEMU_THREAD_DETACHED);
+    }
     d.on = true;
     return true;
 }
@@ -1894,7 +2380,9 @@ void xenos_metal_resolve(XenosGPU *g, int x0, int y0, int x1, int y1)
     qemu_rec_mutex_lock(&d.lock);
     flush_draws();                  /* the resolve reads what they drew */
     record_resolve(g, x0, y0, x1, y1, copy, cl_color, cl_depth);
-    submit();
+    if (!(d.n_resolves % 8)) {
+        submit();                   /* keep the GPU busy meanwhile */
+    }
     qemu_rec_mutex_unlock(&d.lock);
 }
 
@@ -1906,6 +2394,7 @@ void xenos_metal_sync(void)
     qemu_rec_mutex_lock(&d.lock);
     wait_idle();
     qemu_rec_mutex_unlock(&d.lock);
+    after_drain();                  /* fences land before what follows */
 }
 
 void xenos_metal_sync_edram(void)
@@ -1927,18 +2416,38 @@ void xenos_metal_mig_post_load(void)
 {
     xenos_metal_sync();
     d.edram_cpu = d.edram_vram != NULL;     /* just loaded into g->edram */
+    if (d.ram_vram) {
+        memset(d.mir_epoch, 0, (d.ram_size >> 12) * sizeof(uint32_t));
+    }
 }
 
 void xenos_metal_new_frame(void)
 {
     xenos_metal_flush();            /* keep the GPU busy */
+    if (d.lib_dirty && get_clock() - d.lib_stored > 3 * NANOSECONDS_PER_SECOND) {
+        lib_exit(NULL, NULL);       /* a quiet moment: save the pipelines */
+    }
 }
 
-/* conservative for now: the callback runs once the GPU is idle */
+static void after_add(XeAfter a)
+{
+    qemu_rec_mutex_lock(&d.lock);
+    g_array_append_val(d.after, a);
+    if (!xenos_metal_on_cp_thread) {
+        flush_draws();              /* no CP run follows to submit it */
+        submit();
+    }
+    qemu_rec_mutex_unlock(&d.lock);
+}
+
 void xenos_metal_after(void (*fn)(void *), void *opaque)
 {
-    xenos_metal_sync();
-    fn(opaque);
+    if (!d.on || !d.async) {
+        xenos_metal_sync();
+        fn(opaque);
+        return;
+    }
+    after_add((XeAfter){ .fn = fn, .opaque = opaque });
 }
 
 void xenos_metal_flush(void)
@@ -1952,11 +2461,15 @@ void xenos_metal_flush(void)
     qemu_rec_mutex_unlock(&d.lock);
 }
 
-/* the caller writes it once the GPU work before it has landed */
 bool xenos_metal_mem_write(uint32_t addr, uint32_t le_value)
 {
-    xenos_metal_sync();
-    return false;
+    if (!d.on || !d.async) {
+        xenos_metal_sync();
+        return false;               /* the caller writes it now */
+    }
+    x360_ram_gpu_wrote(addr & 0x1ffffffc, 4);
+    after_add((XeAfter){ .addr = addr & 0x1ffffffc, .val = le_value });
+    return true;
 }
 
 void xenos_metal_stats(char *buf, size_t len)
@@ -1969,11 +2482,15 @@ void xenos_metal_stats(char *buf, size_t len)
              PRIu64 " in software: prim %" PRIu64 " memexport %" PRIu64
              " shader %" PRIu64 " space %" PRIu64 "), %" PRIu64
              " resolves, %" PRIu64
-             " syncs, %" PRIu64 " shaders compiled in %" PRIu64 " ms",
+             " syncs (%" PRIu64 " ms), %" PRIu64 " shaders compiled in %"
+             PRIu64 " ms (%" PRIu64 " from disk), pipelines %" PRIu64
+             " ms, mirror %" PRIu64 " MiB, edram copies %" PRIu64,
              d.n_draws, d.n_batches, d.n_sw_draws, d.sw_why[SW_PRIM],
              d.sw_why[SW_MEMEXPORT], d.sw_why[SW_SHADER], d.sw_why[SW_SPACE],
              d.n_resolves, d.n_syncs,
-             d.n_compiles, d.compile_ns / 1000000);
+             d.sync_ns / 1000000, d.n_compiles, d.compile_ns / 1000000,
+             d.n_cached, d.pso_ns / 1000000, d.mir_bytes >> 20,
+             d.n_edram_copies);
 }
 
 void xenos_metal_counters(uint64_t c[5])

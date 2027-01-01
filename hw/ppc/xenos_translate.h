@@ -25,6 +25,9 @@ typedef struct XenosShaderInfo {
     uint8_t written;
     bool zexport;
     bool kills;             /* pixel shader has kill instructions */
+    /* what the shader reads from guest memory, whatever hw_tex is */
+    uint32_t tex_mask;      /* bit n: texture fetch constant n */
+    bool vfetch;            /* vertex fetches */
 } XenosShaderInfo;
 
 char *xenos_msl_translate(const uint32_t *code, unsigned ndwords, bool pixel,
