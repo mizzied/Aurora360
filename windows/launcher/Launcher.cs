@@ -196,6 +196,7 @@ namespace Aurora360
     {
         public string Nand = "", CpuKey = "", OneBl = "", Patches = "", Hdd = "";
         public bool Remember = true, Gpu = true, SkipAnim, FullScreen, Network;
+        public int Scale = 1;               /* X360_D3D12_SCALE, 1 to 3 */
 
         public static string Home
         {
@@ -228,7 +229,8 @@ namespace Aurora360
             Directory.CreateDirectory(Home);
             File.WriteAllLines(FilePath, new string[] {
                 "nand=" + Nand, "patches=" + Patches, "hdd=" + Hdd,
-                "remember=" + Remember, "gpu=" + Gpu, "skipanim=" + SkipAnim,
+                "remember=" + Remember, "gpu=" + Gpu, "scale=" + Scale,
+                "skipanim=" + SkipAnim,
                 "fullscreen=" + FullScreen, "network=" + Network,
                 "cpukey=" + (Remember ? Protect(CpuKey) : ""),
                 "onebl=" + (Remember ? Protect(OneBl) : ""),
@@ -252,6 +254,7 @@ namespace Aurora360
             Func<string, bool, bool> flag = (k, d) => v.ContainsKey(k) ? v[k] == "True" : d;
             s.Nand = str("nand"); s.Patches = str("patches"); s.Hdd = str("hdd");
             s.Remember = flag("remember", true); s.Gpu = flag("gpu", true);
+            s.Scale = str("scale") == "2" ? 2 : str("scale") == "3" ? 3 : 1;
             s.SkipAnim = flag("skipanim", false);
             s.FullScreen = flag("fullscreen", false);
             s.Network = flag("network", false);
@@ -339,7 +342,7 @@ namespace Aurora360
     {
         readonly TextBox nand, cpu, onebl, patches, hdd;
         readonly Label nandInfo, status;
-        readonly ComboBox gpu;
+        readonly ComboBox gpu, scale;
         readonly CheckBox remember, showKeys, skipAnim, fullScreen, network;
         readonly Button play;
         readonly TableLayoutPanel grid;
@@ -395,6 +398,18 @@ namespace Aurora360
             gpu.SelectedIndex = s.Gpu ? 0 : 1;
             gpu.Dock = DockStyle.Fill;
             AddRow("&Graphics", gpu, null);
+            scale = new ComboBox();
+            scale.DropDownStyle = ComboBoxStyle.DropDownList;
+            scale.Items.Add("As on the console");
+            scale.Items.Add("2x: sharper (720p becomes 1440p)");
+            scale.Items.Add("3x: sharpest (720p becomes 4K, needs a fast card)");
+            scale.SelectedIndex = s.Scale - 1;
+            scale.Dock = DockStyle.Fill;
+            scale.Enabled = s.Gpu;
+            gpu.SelectedIndexChanged += delegate { scale.Enabled = gpu.SelectedIndex == 0; };
+            tip.SetToolTip(scale, "Draws more pixels than the console does. Shapes and their " +
+                           "edges get sharper; text and pictures keep the detail they have.");
+            AddRow("&Resolution", scale, null);
 
             skipAnim = Check("S&kip the boot animation", s.SkipAnim);
             fullScreen = Check("&Full screen", s.FullScreen);
@@ -582,6 +597,7 @@ namespace Aurora360
             s.Hdd = hdd.Text.Trim();
             s.Remember = remember.Checked;
             s.Gpu = gpu.SelectedIndex == 0;
+            s.Scale = scale.SelectedIndex + 1;
             s.SkipAnim = skipAnim.Checked;
             s.FullScreen = fullScreen.Checked;
             s.Network = network.Checked;
@@ -664,6 +680,7 @@ namespace Aurora360
                 i.RedirectStandardError = true;
                 i.WorkingDirectory = dir;
                 i.EnvironmentVariables["X360_GPU"] = s.Gpu ? "d3d12" : "soft";
+                i.EnvironmentVariables["X360_D3D12_SCALE"] = s.Scale.ToString();
                 /* a 1080p TV, whatever size the window starts with */
                 i.EnvironmentVariables["X360_FIXED_EDID"] = "1";
                 i.EnvironmentVariables["SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS"] = "0";
