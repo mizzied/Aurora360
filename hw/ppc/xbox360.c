@@ -2024,7 +2024,7 @@ static int x360_edid_build(uint8_t *e, int maxw, int maxh)
     }
     edid_dtd(e + 0x36, &x360_modes[top]);                  /* preferred */
     d = e + 0x48;                                           /* monitor name */
-    memcpy(d, "\0\0\0\xfc\0QEMU 360 HDMI\n", 18);
+    memcpy(d, "\0\0\0\xfc\0Aurora360\n   ", 18);
     d = e + 0x5a;                                           /* range limits */
     memcpy(d, "\0\0\0\xfd\0\x17\x3d\x0f\x44\x11\0\x0a      ", 18);
     if (top != 3 && x360_modes[3].w <= x360_modes[top].w &&
