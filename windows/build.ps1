@@ -1,5 +1,6 @@
-# Aurora360: build qemu-system-ppc64 (xbox360 machine) on Windows with the
-# MSYS2 UCRT64 toolchain.  Run windows\setup-msys2.ps1 once first.
+# Aurora360: build Aurora360.exe (QEMU's qemu-system-ppc64 with the xbox360
+# machine) on Windows with the MSYS2 UCRT64 toolchain.  Run
+# windows\setup-msys2.ps1 once first.
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File windows\build.ps1 [-Msys2 C:\msys64] [-BuildDir build-win] [-Reconfigure] [-Debug]
 
@@ -45,4 +46,7 @@ try {
 } finally {
     Pop-Location
 }
-Write-Host "Built $build\qemu-system-ppc64.exe"
+
+# QEMU's build target keeps its name; Aurora360.exe is a copy of it.
+Copy-Item -Force "$build\qemu-system-ppc64.exe" "$build\Aurora360.exe"
+Write-Host "Built $build\Aurora360.exe (a copy of qemu-system-ppc64.exe)"
