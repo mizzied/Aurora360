@@ -4756,6 +4756,15 @@ static void cpuspeed_write(void *opaque, hwaddr addr, uint64_t val,
 {
     Xbox360MachineState *s = opaque;
     s->cpuspeed_val = val;
+    /*
+     * Core voltage change: on CPUs from PVR 0x710700 the hypervisor writes
+     * the new VID (bits 8-13) with the request bit 14 set and the done bit
+     * 15 clear, then waits for bit 13 of the interrupt block's register
+     * 0x6020, which it clears itself before and after.  Complete at once.
+     */
+    if ((val & 0xc000) == 0x4000) {
+        qatomic_or(&s->iic_misc[0x20 / 8], 0x2000);
+    }
 }
 
 /*
