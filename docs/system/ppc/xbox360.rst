@@ -36,8 +36,8 @@ Emulated devices
   Shading Language (including memory export from shaders), an emulated
   EDRAM, resolves, and display scan-out.
 * A wired Xbox 360 controller (``usb-x360pad``), fed from a game
-  controller connected to the host (any controller macOS supports) or from
-  the keyboard.
+  controller connected to the host (any controller macOS supports, XInput
+  controllers on Windows) or from the keyboard.
 
 Machine options
 ---------------
@@ -205,8 +205,10 @@ Controller and keyboard
 
 A wired Xbox 360 controller is plugged into the first USB port.  Its input
 comes from any game controller macOS supports (Xbox, DualShock,
-DualSense, MFi; USB or Bluetooth, connected before or while QEMU runs), and
-from the keyboard while the window has focus:
+DualSense, MFi; USB or Bluetooth, connected before or while QEMU runs) or,
+on Windows, from the first XInput controller (Xbox 360, One and Series, or
+anything that presents itself as one), and from the keyboard while the
+window has focus:
 
 ======================  ==================
 Key                     Controller

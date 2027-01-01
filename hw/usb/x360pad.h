@@ -32,7 +32,8 @@ typedef struct X360PadInput {
 } X360PadInput;
 
 /*
- * Host game controller (macOS GameController framework; a stub elsewhere).
+ * Host game controller (GameController framework on macOS, XInput on
+ * Windows; a stub elsewhere).
  * x360pad_host_poll returns false when no host controller is connected.
  */
 void x360pad_host_init(void);
