@@ -92,6 +92,7 @@
 #include "hw/core/irq.h"
 #include "system/runstate.h"
 #include "qemu/main-loop.h"
+#include "qemu/rcu.h"
 #include "xbox360_enet.h"
 #include "xbox360_sata.h"
 #include "system/block-backend.h"
@@ -166,6 +167,8 @@ struct Xbox360MachineState {
     uint32_t xma_pending[10];       /* kicked contexts (bitmasks) */
     QEMUTimer *xma_timer;
     QEMUTimer *sfcx_timer;
+    QemuSemaphore sfcx_sem;         /* a command waits for its completion */
+    int64_t sfcx_due;               /* when (get_clock) */
     uint32_t aud_reg[0x10];         /* audio controller 0xEA001600 */
     QEMUTimer *aud_timer;
     int64_t aud_next[2];            /* virtual us of next descriptor done */
@@ -1441,7 +1444,7 @@ static int x360_tl_on = -1;
 static bool x360_tl(void)
 {
     if (unlikely(x360_tl_on < 0)) {
-        x360_tl_on = getenv("X360_TIMELINE") != NULL;
+        x360_tl_on = CGETENV("X360_TIMELINE") != NULL;
     }
     return x360_tl_on;
 }
@@ -2277,7 +2280,7 @@ static uint64_t smc_read(void *opaque, hwaddr addr, unsigned size)
     uint64_t v = smc_read_(opaque, addr);
     static unsigned n;
 
-    if (getenv("X360_SMCLOG") && n++ < 200) {
+    if (CGETENV("X360_SMCLOG") && n++ < 200) {
         qemu_log("smc R %02x -> %08x\n", (unsigned)addr, (uint32_t)v);
     }
     return v;
@@ -2315,7 +2318,7 @@ static void smc_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     Xbox360MachineState *s = opaque;
 
-    if (getenv("X360_SMCLOG")) {
+    if (CGETENV("X360_SMCLOG")) {
         qemu_log("smc W %02x <- %08x\n", (unsigned)addr, (uint32_t)val);
     }
 
@@ -2671,11 +2674,39 @@ static void x360_sfcx_done(void *opaque)
 {
     Xbox360MachineState *s = opaque;
 
+    if (!(s->sfcx_reg[SFCX_STATUS / 4] & 1)) {
+        return;                     /* already completed */
+    }
     s->sfcx_reg[SFCX_STATUS / 4] &= ~1u;
     if (s->sfcx_reg[SFCX_CONFIG / 4] & 0x4) {
         s->sfcx_reg[SFCX_STATUS / 4] |= 0x100;
         x360_route_irq(s, 0x44, 0x18);
     }
+}
+
+/*
+ * Completes NAND commands on time.  A timer does not: where the main loop
+ * sleeps in milliseconds (Windows) it fires 1 to 4 ms late, and as the
+ * kernel reads the flash a few pages per command, that took most of the
+ * boot and of loading the dashboard.  The timer stays as a fallback.
+ */
+static void *x360_sfcx_thread(void *opaque)
+{
+    Xbox360MachineState *s = opaque;
+
+    rcu_register_thread();
+    for (;;) {
+        qemu_sem_wait(&s->sfcx_sem);
+        while (get_clock() < qatomic_read(&s->sfcx_due)) {
+            cpu_relax();
+        }
+        bql_lock();
+        if (runstate_is_running()) {
+            x360_sfcx_done(s);
+        }
+        bql_unlock();
+    }
+    return NULL;
 }
 
 static uint64_t sfcx_read(void *opaque, hwaddr addr, unsigned size)
@@ -2686,7 +2717,7 @@ static uint64_t sfcx_read(void *opaque, hwaddr addr, unsigned size)
 
     if (addr == SFCX_STATUS) {
         v |= SFCX_ST_PIN_BY_N | SFCX_ST_PIN_WP_N;
-    } else if (getenv("X360_SFCXLOG")) {
+    } else if (CGETENV("X360_SFCXLOG")) {
         qemu_log("sfcx R %02x -> %08x\n", (unsigned)addr, v);
     }
     return bswap32(v);
@@ -2713,14 +2744,16 @@ static void sfcx_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         if (v >= 2 && v <= 8) {
             s->sfcx_reg[SFCX_STATUS / 4] |= 1;          /* busy */
             timer_mod(s->sfcx_timer,
-                      qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 25);
+                      qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 1000);
+            qatomic_set(&s->sfcx_due, get_clock() + 25 * SCALE_US);
+            qemu_sem_post(&s->sfcx_sem);
         } else if (s->sfcx_reg[SFCX_CONFIG / 4] & 0x4) {
             s->sfcx_reg[SFCX_STATUS / 4] |= 0x100;
             x360_route_irq(s, 0x44, 0x18);
         }
         break;
     case SFCX_ADDRESS:
-        if (getenv("X360_SFCXLOG")) {
+        if (CGETENV("X360_SFCXLOG")) {
             qemu_log("sfcx W addr %08x lr %08" PRIx64 " nip %08" PRIx64 "\n", v,
                      current_cpu ? (uint64_t)cpu_env(current_cpu)->lr : 0,
                      current_cpu ? (uint64_t)cpu_env(current_cpu)->nip : 0);
@@ -3218,6 +3251,16 @@ static bool xe_packet(Xbox360MachineState *s, XeStream *st, uint32_t *ib_addr,
             d[i] = xe_next(st);
         }
         uint32_t v = (d[0] & 0x10) ? xe_mem_read(d[1]) : xe_reg_read(s, d[1]);
+#ifdef CONFIG_XENOS_D3D12
+        /*
+         * The busy bit is for the guest's CPU.  The command processor
+         * waits for it to order its own work, which the host GPU's queue
+         * does already.
+         */
+        if (!(d[0] & 0x10) && (d[1] & 0x7fff) == XREG_COHER_STATUS_HOST) {
+            v &= ~0x80000000u;
+        }
+#endif
         static bool tl_waiting;
         if (!xe_compare(d[0], v & d[3], d[2])) {
             if (x360_tl() && !tl_waiting) {
@@ -3939,7 +3982,7 @@ static void xe_regwatch(const char *src, uint32_t idx, uint32_t v)
 {
     static long w = -2;
     if (w == -2) {
-        const char *e = getenv("X360_REGWATCH");
+        const char *e = CGETENV("X360_REGWATCH");
         w = e ? x360_parse_i64(e, 0) : -1;
     }
     if (w >= 0 && idx == (uint32_t)w) {
@@ -4013,7 +4056,7 @@ static void gpu_write_locked(void *opaque, hwaddr addr, uint64_t val,
             timer_mod(s->cp_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 20);
         }
     }
-    if (getenv("X360_GPULOG")) {
+    if (CGETENV("X360_GPULOG")) {
         qemu_log("gpu W %04x <- %08x\n", (unsigned)addr, (uint32_t)val);
     }
     if (x360_tl() && ((addr / 4 >= 0x1c0 && addr / 4 <= 0x1c7) ||
@@ -4143,10 +4186,10 @@ static void x360_vbl_tick(void *opaque)
             fprintf(stderr, "TL %" PRId64 " flip\n", get_clock() / 1000);
         }
     }
-    if (getenv("X360_CTL") && !(s->vbl_count % 120)) {
+    if (CGETENV("X360_CTL") && !(s->vbl_count % 120)) {
         /* debugging: runtime switches from a file, "decode_all=0|1" */
         g_autofree char *ctl = NULL;
-        if (g_file_get_contents(getenv("X360_CTL"), &ctl, NULL, NULL)) {
+        if (g_file_get_contents(CGETENV("X360_CTL"), &ctl, NULL, NULL)) {
             static char last_ctl[64];
             g_strstrip(ctl);
             if (x360_tl() && strncmp(last_ctl, ctl, sizeof(last_ctl) - 1)) {
@@ -4328,7 +4371,7 @@ static void x360_vbl_tick(void *opaque)
             }
         }
     }
-    if (getenv("X360_PERF") && !(s->vbl_count % 120)) {
+    if (CGETENV("X360_PERF") && !(s->vbl_count % 120)) {
         static uint64_t last_flips, last_draws;
         static int64_t last_ms, last_cp;
         int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
@@ -4497,7 +4540,7 @@ static void x360_vbl_tick(void *opaque)
         last_draws = s->xg.draws;
         last_cp = s->cp_ns;
     }
-    if (getenv("X360_GPUDBG") && !(s->vbl_count % 120)) {
+    if (CGETENV("X360_GPUDBG") && !(s->vbl_count % 120)) {
         qemu_log("xenos: display");
         for (unsigned r = 0x6100; r < 0x6160; r += 4) {
             if (s->gpu[r / 4]) {
@@ -4730,7 +4773,7 @@ static void post_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         x360_patch_bootanim(s);                 /* kernel video init */
     }
     if (val != s->last_post) {
-        if (getenv("X360_POSTSP") && current_cpu) {
+        if (CGETENV("X360_POSTSP") && current_cpu) {
             CPUPPCState *e = cpu_env(current_cpu);
             info_report("xbox360: POST 0x%02x (cpu %d nip %08" PRIx64
                         " srr0 %08" PRIx64 " sprg1 %08" PRIx64
@@ -4786,7 +4829,7 @@ static uint64_t rng_read(void *opaque, hwaddr addr, unsigned size)
          */
         static uint64_t st;
         if (!st) {
-            const char *e = getenv("X360_RNGSEED");
+            const char *e = CGETENV("X360_RNGSEED");
             st = e ? x360_parse_u64(e, 0) | 1 : 0x9e3779b97f4a7c15ull;
         }
         st ^= st >> 12; st ^= st << 25; st ^= st >> 27;
@@ -4926,7 +4969,7 @@ static void pcicfg_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     stn_le_p(s->pcicfg_space[dev] + reg, size, val);
-    if (getenv("X360_PCILOG")) {
+    if (CGETENV("X360_PCILOG")) {
         fprintf(stderr, "pcicfg W dev %02x reg %02x <- %08x (%u)\n", dev, reg,
                 (uint32_t)val, size);
     }
@@ -5017,8 +5060,8 @@ static void x360_aud_push(uint32_t addr, uint32_t len)
 
     if (!dump_init) {
         dump_init = 1;
-        if (getenv("X360_AUDDUMP")) {
-            dump = fopen(getenv("X360_AUDDUMP"), "ab");
+        if (CGETENV("X360_AUDDUMP")) {
+            dump = fopen(CGETENV("X360_AUDDUMP"), "ab");
         }
     }
     while (len) {
@@ -5574,7 +5617,7 @@ static void x360_ehci0_irq(void *opaque, int n, int level)
 {
     Xbox360MachineState *s = opaque;
 
-    if (getenv("X360_EHCILOG") && level != s->ehci0_level) {
+    if (CGETENV("X360_EHCILOG") && level != s->ehci0_level) {
         uint32_t r = s->pcibr_reg[0x24 / 4];
         int t = ctz32((r >> 8) & 0x3f);
         fprintf(stderr, "ehci0 irq %d at %.3f ms route %08x t%d run %d "
@@ -6466,6 +6509,12 @@ static void xbox360_init(MachineState *machine)
     memory_region_add_subregion(&s->pcispace, 0xEA001600 - 0xC0000000,
                                 &s->audio);
     s->sfcx_timer = timer_new_us(QEMU_CLOCK_VIRTUAL, x360_sfcx_done, s);
+    {
+        QemuThread t;
+        qemu_sem_init(&s->sfcx_sem, 0);
+        qemu_thread_create(&t, "sfcx", x360_sfcx_thread, s,
+                           QEMU_THREAD_DETACHED);
+    }
     memory_region_init_io(&s->xma, NULL, &xma_ops, s, "xbox360.xma", 0x400);
     if (!getenv("X360_AUD_LOCKED")) {
         memory_region_enable_lockless_io(&s->xma);
