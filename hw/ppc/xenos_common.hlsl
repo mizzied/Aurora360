@@ -32,6 +32,34 @@
 #define XE_RAM_MASK     0x1fffffffu
 
 /*
+ * Internal resolution scale (X360_D3D12_SCALE, XE_SCALE defined by
+ * xenos_d3d12.c): every guest pixel is XE_SCALE x XE_SCALE sub-pixels.
+ *
+ * Memory at scale is made of XE_SS interleaved planes: dword i of the
+ * EDRAM becomes the dwords i * XE_SS + sub, and plane `sub` holds what the
+ * guest's own resolution would give with its pixels moved by that fraction
+ * of a pixel.  So the guest's address arithmetic (tiles, 64bpp samples,
+ * the swapped halves of depth tiles, one format aliased onto another)
+ * holds for every plane as it is.  Plane XE_SUB is the one guest memory
+ * gets: its sub-pixels are the nearest to the guest's pixel centres that
+ * the same edges cover.
+ *
+ * Resolved memory is kept the same way, in a pool of 4 KiB guest pages
+ * (XE_SS times as large each) that follows the mirror of guest RAM in one
+ * buffer.  Between them is a page table: the dword index of each guest
+ * page in the pool, 0 = the page exists only in the mirror, at 1x.
+ */
+#ifndef XE_SCALE
+#define XE_SCALE 1
+#endif
+#define XE_SS       uint(XE_SCALE * XE_SCALE)
+#define XE_SUB      uint((XE_SCALE / 2) * (XE_SCALE + 1))
+#define XE_PT_BASE  0x08000000u             /* dword index: after 512 MiB */
+#if XE_SCALE > 1 && defined(XE_PS)
+#define XE_HIRES                            /* textures may be at scale */
+#endif
+
+/*
  * Guest RAM.  Metal makes it read-only unless the shader exports to memory;
  * here it is always the one root UAV (u0) the backend binds, so every
  * pipeline sees the same view of it.
@@ -57,8 +85,11 @@ struct XeDraw {
     uint stride;        /* float4s per post-VS vertex */
     uint rt_w, rt_h;    /* render pass size (pixels) */
     uint corner_base;   /* prim 0x40: word offset of the corner table */
-    uint dbg;           /* debugging (X360_HOSTRT_DBG bit 16: alpha view) */
+    uint hires;         /* bit n: texture n has pages at scale (XE_HIRES) */
 };
+#if defined(XE_VS) || defined(XE_PS) || defined(XE_ASM)
+ConstantBuffer<XeDraw> g_draw : register(b0);
+#endif
 
 struct XeResolveArgs {
     int x0, y0, x1, y1;         /* EDRAM pixel rectangle */
@@ -592,6 +623,8 @@ struct XeTex {
     uint dim, depth;            /* 1 = 2D, 2 = 3D, 3 = cube; slices/faces */
     bool tiled;
     int exp_adj;
+    uint sub;                   /* plane to read where there is one */
+    bool hires;
 };
 
 XeTex tex_const(StructuredBuffer<uint> st, uint slot)
@@ -629,6 +662,8 @@ XeTex tex_const(StructuredBuffer<uint> st, uint slot)
     if (!t.pitch) {
         t.pitch = (t.width + 31u) & ~31u;
     }
+    t.sub = 0u;
+    t.hires = false;
     return t;
 }
 
@@ -684,40 +719,55 @@ float4 texel(XE_RAM ram, XeTex t, int x, int y, int z = 0)
     }
     float4 o = float4(0.0f, 0.0f, 0.0f, 1.0f);
     uint e = t.endian;
+    /*
+     * The element's dwords are ram[w], ram[w + ws], ...; an element never
+     * crosses a page, so one look at the page table does for all of them.
+     */
+    uint w = (a & XE_RAM_MASK) >> 2, ws = 1u;
+#ifdef XE_HIRES
+    if (t.hires) {
+        uint at = ram[XE_PT_BASE + (w >> 10)];
+        if (at) {
+            w = at + (w & 1023u) * XE_SS + t.sub;
+            ws = XE_SS;
+        }
+    }
+#endif
+#define TX(n) gswap(ram[w + (n) * ws], e)
 
     switch (cf) {
     case 22u:                                       /* 24_8: resolved depth */
-        o.x = float(rd32(ram, a, e) >> 8) / 16777215.0f;
+        o.x = float(TX(0u) >> 8) / 16777215.0f;
         break;
     case 23u:                                       /* 24_8_FLOAT (20e4) */
-        o.x = f20e4_to_f32(rd32(ram, a, e) >> 8);
+        o.x = f20e4_to_f32(TX(0u) >> 8);
         break;
     case 16u: {                                     /* 10_11_11 */
-        uint v = rd32(ram, a, e);
+        uint v = TX(0u);
         o.xyz = float3(float(v & 0x7ffu) / 2047.0f,
                        float((v >> 11) & 0x7ffu) / 2047.0f,
                        float(v >> 22) / 1023.0f);
         break;
     }
     case 17u: {                                     /* 11_11_10 */
-        uint v = rd32(ram, a, e);
+        uint v = TX(0u);
         o.xyz = float3(float(v & 0x3ffu) / 1023.0f,
                        float((v >> 10) & 0x7ffu) / 2047.0f,
                        float(v >> 21) / 2047.0f);
         break;
     }
     case 58u: {                                     /* DXT3A: 4-bit values */
-        uint aw = rd32(ram, a + ((uint(y) & 3u) >= 2u ? 4u : 0u), e);
+        uint aw = TX((uint(y) & 3u) >> 1);
         o.x = float((aw >> (((uint(y) & 1u) * 4u + (uint(x) & 3u)) * 4u)) & 15u) / 15.0f;
         break;
     }
     case 59u: {                                     /* DXT5A: one BC4 block */
-        uint q0 = rd32(ram, a, e), q1 = rd32(ram, a + 4u, e);
+        uint q0 = TX(0u), q1 = TX(1u);
         o.x = bc4(q0, q1, bc4_index(q0, q1, uint(x), uint(y)));
         break;
     }
     case 60u: {                                     /* CTX1: 2-channel, 8:8 ends */
-        uint w0 = rd32(ram, a, e), w1 = rd32(ram, a + 4u, e);
+        uint w0 = TX(0u), w1 = TX(1u);
         float2 p0 = float2(float(w0 & 0xffu), float((w0 >> 8) & 0xffu)) / 255.0f;
         float2 p1 = float2(float((w0 >> 16) & 0xffu), float(w0 >> 24)) / 255.0f;
         uint sel = (w1 >> (((uint(y) & 3u) * 4u + (uint(x) & 3u)) * 2u)) & 3u;
@@ -726,19 +776,19 @@ float4 texel(XE_RAM ram, XeTex t, int x, int y, int z = 0)
         break;
     }
     case 6u: case 14u: {                            /* 8_8_8_8 */
-        uint v = rd32(ram, a, e);
+        uint v = TX(0u);
         o = float4(float(v & 0xffu), float((v >> 8) & 0xffu),
                    float((v >> 16) & 0xffu), float(v >> 24)) / 255.0f;
         break;
     }
     case 2u: case 8u: case 9u: {                    /* 8 */
-        uint v = rd32(ram, a & ~3u, e);
+        uint v = TX(0u);
         o.x = float((v >> ((a & 3u) * 8u)) & 0xffu) / 255.0f;
         break;
     }
     case 3u: case 4u: case 5u: case 10u: case 15u: case 13u: case 24u:
     case 30u: case 11u: {
-        uint v = rd32(ram, a & ~3u, e);
+        uint v = TX(0u);
         uint h = (v >> ((a & 2u) * 8u)) & 0xffffu;
         switch (cf) {
         case 10u:
@@ -769,49 +819,49 @@ float4 texel(XE_RAM ram, XeTex t, int x, int y, int z = 0)
         break;
     }
     case 7u: {                                      /* 2_10_10_10 */
-        uint v = rd32(ram, a, e);
+        uint v = TX(0u);
         o = float4(float(v & 0x3ffu) / 1023.0f, float((v >> 10) & 0x3ffu) / 1023.0f,
                    float((v >> 20) & 0x3ffu) / 1023.0f, float(v >> 30) / 3.0f);
         break;
     }
     case 25u: {                                     /* 16_16 */
-        uint v = rd32(ram, a, e);
+        uint v = TX(0u);
         o.xy = float2(float(v & 0xffffu), float(v >> 16)) / 65535.0f;
         break;
     }
     case 26u: {                                     /* 16_16_16_16 */
-        uint v0 = rd32(ram, a, e), v1 = rd32(ram, a + 4u, e);
+        uint v0 = TX(0u), v1 = TX(1u);
         o = float4(float(v0 & 0xffffu), float(v0 >> 16), float(v1 & 0xffffu),
                    float(v1 >> 16)) / 65535.0f;
         break;
     }
     case 31u: {
-        uint v = rd32(ram, a, e);
+        uint v = TX(0u);
         o.xy = float2(xhalf2f(v & 0xffffu), xhalf2f(v >> 16));
         break;
     }
     case 32u: {
-        uint v0 = rd32(ram, a, e), v1 = rd32(ram, a + 4u, e);
+        uint v0 = TX(0u), v1 = TX(1u);
         o = float4(xhalf2f(v0 & 0xffffu), xhalf2f(v0 >> 16), xhalf2f(v1 & 0xffffu),
                    xhalf2f(v1 >> 16));
         break;
     }
     case 33u:
-        o.x = float(rd32(ram, a, e)) / 4294967295.0f;
+        o.x = float(TX(0u)) / 4294967295.0f;
         break;
     case 36u:
-        o.x = asfloat(rd32(ram, a, e));
+        o.x = asfloat(TX(0u));
         break;
     case 37u:
-        o.xy = float2(asfloat(rd32(ram, a, e)), asfloat(rd32(ram, a + 4u, e)));
+        o.xy = float2(asfloat(TX(0u)), asfloat(TX(1u)));
         break;
     case 38u:
-        o = float4(asfloat(rd32(ram, a, e)), asfloat(rd32(ram, a + 4u, e)),
-                   asfloat(rd32(ram, a + 8u, e)), asfloat(rd32(ram, a + 12u, e)));
+        o = float4(asfloat(TX(0u)), asfloat(TX(1u)),
+                   asfloat(TX(2u)), asfloat(TX(3u)));
         break;
     case 18u: case 19u: case 20u: {                 /* DXT1, DXT2/3, DXT4/5 */
-        uint cb = a + (cf == 18u ? 0u : 8u);
-        uint w0 = rd32(ram, cb, e), w1 = rd32(ram, cb + 4u, e);
+        uint cb = cf == 18u ? 0u : 2u;
+        uint w0 = TX(cb), w1 = TX(cb + 1u);
         uint c0 = w0 & 0xffffu, c1 = w0 >> 16;
         uint sel = (w1 >> (((uint(y) & 3u) * 4u + (uint(x) & 3u)) * 2u)) & 3u;
         float3 p0 = unpack565(c0), p1 = unpack565(c1);
@@ -824,17 +874,17 @@ float4 texel(XE_RAM ram, XeTex t, int x, int y, int z = 0)
         }
         o.w = (cf == 18u && c0 <= c1 && sel == 3u) ? 0.0f : 1.0f;
         if (cf == 19u) {
-            uint aw = rd32(ram, a + ((uint(y) & 3u) >= 2u ? 4u : 0u), e);
+            uint aw = TX((uint(y) & 3u) >> 1);
             o.w = float((aw >> (((uint(y) & 1u) * 4u + (uint(x) & 3u)) * 4u)) & 15u) / 15.0f;
         } else if (cf == 20u) {
-            uint q0 = rd32(ram, a, e), q1 = rd32(ram, a + 4u, e);
+            uint q0 = TX(0u), q1 = TX(1u);
             o.w = bc4(q0, q1, bc4_index(q0, q1, uint(x), uint(y)));
         }
         break;
     }
     case 49u: {                                     /* DXN (2x BC4) */
         for (uint ch = 0u; ch < 2u; ch++) {
-            uint q0 = rd32(ram, a + ch * 8u, e), q1 = rd32(ram, a + ch * 8u + 4u, e);
+            uint q0 = TX(ch * 2u), q1 = TX(ch * 2u + 1u);
             o[ch] = bc4(q0, q1, bc4_index(q0, q1, uint(x), uint(y)));
         }
         o.zw = float2(0.0f, 1.0f);
@@ -843,6 +893,7 @@ float4 texel(XE_RAM ram, XeTex t, int x, int y, int z = 0)
     default:
         o = float4(1.0f, 0.0f, 1.0f, 1.0f);
     }
+#undef TX
     return o;
 }
 
@@ -925,6 +976,19 @@ float4 tfetch(XE_RAM ram, StructuredBuffer<uint> st, uint slot, float2 uv,
     fx += float(offx) * 0.5f;
     fy += float(offy) * 0.5f;
     int w = int(t.width), h = int(t.height);
+#ifdef XE_HIRES
+    /*
+     * A texture with pages at scale is addressed in sub-pixels: filtering
+     * takes its neighbours from there.  Its pages that are only there at
+     * 1x give each texel XE_SS times.
+     */
+    t.hires = ((g_draw.hires >> slot) & 1u) != 0u;
+    int sc = t.hires ? XE_SCALE : 1;
+    fx *= float(sc);
+    fy *= float(sc);
+    w *= sc;
+    h *= sc;
+#endif
     /*
      * One texel() in a loop, not one per tap: it is inlined with every
      * format's decoder, and a shader with nine fetches took DXC and the
@@ -941,8 +1005,17 @@ float4 tfetch(XE_RAM ram, StructuredBuffer<uint> st, uint slot, float2 uv,
         int dx = int(k & 1u), dy = int(k >> 1);
         float wt = linear_ ? (dx != 0 ? ax : 1.0f - ax) *
                              (dy != 0 ? ay : 1.0f - ay) : 1.0f;
-        c += wt * texel(ram, t, wrap_coord(int(flx) + dx, w, t.clamp_x),
-                        wrap_coord(int(fly) + dy, h, t.clamp_y));
+        int tx = wrap_coord(int(flx) + dx, w, t.clamp_x);
+        int ty = wrap_coord(int(fly) + dy, h, t.clamp_y);
+#ifdef XE_HIRES
+        if (t.hires) {
+            uint ux = uint(tx), uy = uint(ty);
+            t.sub = (uy % XE_SCALE) * XE_SCALE + ux % XE_SCALE;
+            tx = int(ux / XE_SCALE);
+            ty = int(uy / XE_SCALE);
+        }
+#endif
+        c += wt * texel(ram, t, tx, ty);
     }
     return tex_finish(t, c);
 }
@@ -1047,7 +1120,6 @@ bool xbool(StructuredBuffer<uint> st, uint i)
     "RootConstants(num32BitConstants=13, b0), UAV(u0), UAV(u1), SRV(t0), " \
     "UAV(u2), SRV(t1)"
 
-ConstantBuffer<XeDraw> g_draw : register(b0);
 RWStructuredBuffer<uint> g_ram : register(u0);
 #ifdef XE_PS
 RasterizerOrderedStructuredBuffer<uint> g_edram : register(u1);
@@ -1254,6 +1326,22 @@ XeV2F xe_asm_vs(uint vid : SV_VertexID)
     float pc = (reg(g_st, 0x2302u) & 1u) ? 0.5f : 0.0f;
     float sx = me.x + ox + 0.5f - pc, sy = me.y + oy + 0.5f - pc;
     float W = me.w;
+#if XE_SCALE > 1
+    /*
+     * 2D drawn on whole pixel coordinates puts its edges through pixel
+     * centres, and the fill rule then gives it those pixels as a whole.
+     * At scale that edge would cut them in two (a gap at the left and top
+     * of full-screen passes, one sub-pixel too many on the other side), so
+     * it is moved to the edge of the pixel, which covers the same pixels.
+     * With MSAA such an edge does cut pixels, on the console too.
+     */
+    if (p[0].w == p[1].w && p[0].w == p[2].w &&
+        !((reg(g_st, 0x2000u) >> 16) & 3u)) {
+        float fx = floor(sx), fy = floor(sy);
+        sx = abs(sx - fx - 0.5f) < 1.0f / 64.0f ? fx : sx;
+        sy = abs(sy - fy - 0.5f) < 1.0f / 64.0f ? fy : sy;
+    }
+#endif
     XeV2F vout;
     vout.face = front ? 1.0f : 0.0f;
     if (cull || !isfinite(W) || W == 0.0f) {
@@ -1445,8 +1533,9 @@ uint xe_cov(uint c, uint nsamp)
     return nsamp == 2u ? ((c >> 2) & 1u) | (c & 2u) : 1u;
 }
 
-#define ED_LD(a) (g_edram[(a)])
-#define ED_ST(a, v) (g_edram[(a)] = (v))
+/* sample a of the sub-pixel being shaded (`sub` in xe_ps) */
+#define ED_LD(a) (g_edram[(a) * XE_SS + sub])
+#define ED_ST(a, v) (g_edram[(a) * XE_SS + sub] = (v))
 
 [RootSignature(XE_DRAW_RS)]
 void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
@@ -1454,6 +1543,10 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
     float zc = vin.pos.z;
     float dzdx = ddx(zc), dzdy = ddy(zc);
     bool front = vin.face > 0.5f;
+    /* the rasteriser works in sub-pixels: guest pixel and plane */
+    uint hx = uint(vin.pos.x), hy = uint(vin.pos.y);
+    uint px = hx / XE_SCALE, py = hy / XE_SCALE;
+    uint sub = (hy % XE_SCALE) * XE_SCALE + hx % XE_SCALE;
 
     XeIO io;
     for (int i = 0; i < 16; i++) {
@@ -1470,7 +1563,11 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
     {
         /* param gen position: pixel position in the guest's convention */
         float pc = (reg(g_st, 0x2302u) & 1u) ? 0.5f : 0.0f;
+#if XE_SCALE > 1
+        io.ppos = max(vin.pos.xy / float(XE_SCALE) - 0.5f, 0.0f) + pc;
+#else
         io.ppos = floor(vin.pos.xy) + pc;
+#endif
     }
 #if !defined(XE_NO_EARLYZ) && !defined(XE_PS_ZEXPORT)
     /*
@@ -1486,7 +1583,6 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
             uint pitch = si & 0x3fffu, ms = (si >> 16) & 3u;
             uint nsamp = ms == 0u ? 1u : ms == 1u ? 2u : 4u;
             uint sxn = ms >= 2u ? 2u : 1u, syn = ms >= 1u ? 2u : 1u;
-            uint px = uint(vin.pos.x), py = uint(vin.pos.y);
             uint cov = xe_cov(cov_in, nsamp);
             bool dfloat = ((di >> 16) & 1u) != 0u;
             uint mode = reg(g_st, 0x2205u);
@@ -1494,7 +1590,8 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
             if (front ? ((mode >> 11) & 1u) : ((mode >> 12) & 1u)) {
                 float scale = regf(g_st, front ? 0x2380u : 0x2382u);
                 float offset = regf(g_st, front ? 0x2381u : 0x2383u);
-                poff = max(abs(dzdx), abs(dzdy)) * scale * (1.0f / 16.0f) + offset;
+                poff = max(abs(dzdx), abs(dzdy)) * scale *
+                       (float(XE_SCALE) / 16.0f) + offset;
             }
             bool anyp = false;
             for (uint s = 0u; s < nsamp && !anyp; s++) {
@@ -1532,7 +1629,6 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
     uint pitch = si & 0x3fffu, ms = (si >> 16) & 3u;
     uint nsamp = ms == 0u ? 1u : ms == 1u ? 2u : 4u;
     uint sxn = ms >= 2u ? 2u : 1u, syn = ms >= 1u ? 2u : 1u;
-    uint px = uint(vin.pos.x), py = uint(vin.pos.y);
     uint cov = xe_cov(cov_in, nsamp);
     float4 c0 = io.o[0];
 
@@ -1543,7 +1639,7 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
     }
     /* alpha to coverage, dithered like Xenia */
     if (((cc >> 4) & 1u) && !zonly) {
-        uint oi = ((px & 1u) << 1) | (py & 1u);
+        uint oi = ((hx & 1u) << 1) | (hy & 1u);
         float off = float((cc >> (24u + oi * 2u)) & 3u);
         uint m = 0u;
         if (nsamp == 4u) {
@@ -1581,7 +1677,8 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
         if (pofs_en) {
             float scale = regf(g_st, front ? 0x2380u : 0x2382u);
             float offset = regf(g_st, front ? 0x2381u : 0x2383u);
-            poff = max(abs(dzdx), abs(dzdy)) * scale * (1.0f / 16.0f) + offset;
+            poff = max(abs(dzdx), abs(dzdy)) * scale *
+                       (float(XE_SCALE) / 16.0f) + offset;
         }
         bool zexport = ((io.written >> 16) & 1u) != 0u;
         for (uint s = 0u; s < nsamp; s++) {
@@ -1696,10 +1793,18 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
  *   b0  XeResolveArgs (root constants)    u0  guest RAM
  *   u1  EDRAM                             t0  register snapshot (st)
  *   t1  memory writes (uint2 pairs)       b1  memory write count
+ *   u2  the mirror of guest RAM, page table and pages at scale (XE_SCALE)
  */
+#if XE_SCALE > 1
+#define XE_BASE_RS \
+    "RootConstants(num32BitConstants=8, b0), UAV(u0), UAV(u1), SRV(t0), " \
+    "SRV(t1), RootConstants(num32BitConstants=1, b1), UAV(u2)"
+RWStructuredBuffer<uint> g_vram : register(u2);
+#else
 #define XE_BASE_RS \
     "RootConstants(num32BitConstants=8, b0), UAV(u0), UAV(u1), SRV(t0), " \
     "SRV(t1), RootConstants(num32BitConstants=1, b1)"
+#endif
 
 ConstantBuffer<XeResolveArgs> r : register(b0);
 RWStructuredBuffer<uint> g_ram : register(u0);
@@ -1747,19 +1852,39 @@ uint2 dst_pack(uint fmt, float4 c)
 /* one EDRAM sample of the resolve source, decoded */
 float4 rs_sample(RWStructuredBuffer<uint> edram, StructuredBuffer<uint> st,
                  bool depth, uint ci, uint fmt, bool wide, uint pitch,
-                 uint sxn, uint syn, uint x, uint y, uint s, out uint raw)
+                 uint sxn, uint syn, uint x, uint y, uint s, uint sub,
+                 out uint raw)
 {
     uint xs = x * sxn + (sxn == 2u ? (s & 1u) : 0u);
     uint ys = y * syn + (syn == 2u ? (sxn == 2u ? (s >> 1) : s) : 0u);
     uint a = depth ? edram_daddr(ci & 0xfffu, pitch * sxn, xs, ys)
                    : edram_addr(ci & 0xfffu, pitch * sxn, xs, ys, wide);
-    raw = edram[a];
+    raw = edram[a * XE_SS + sub];
     if (depth) {
         bool dfloat = ((reg(st, 0x2002u) >> 16) & 1u) != 0u;
         float z = dfloat ? f20e4_to_f32(raw >> 8) : float(raw >> 8) / 16777215.0f;
         return float4(z, 0.0f, 0.0f, 1.0f);
     }
-    return rt_unpack(fmt, raw, wide ? edram[(a + 1u) % XE_EDRAM_WORDS] : 0u);
+    return rt_unpack(fmt, raw, wide ? edram[((a + 1u) % XE_EDRAM_WORDS) *
+                                            XE_SS + sub] : 0u);
+}
+
+/* write the bits in mask of a (swapped) dword of plane sub, and of guest
+ * RAM for the plane that stands for it */
+void rs_store(uint addr, uint v, uint mask, uint sub)
+{
+    uint w = (addr & XE_RAM_MASK) >> 2;
+#if XE_SCALE > 1
+    uint at = g_vram[XE_PT_BASE + (w >> 10)];
+    if (at) {
+        uint i = at + (w & 1023u) * XE_SS + sub;
+        g_vram[i] = mask == 0xffffffffu ? v : (g_vram[i] & ~mask) | v;
+    }
+    if (sub != XE_SUB) {
+        return;
+    }
+#endif
+    g_ram[w] = mask == 0xffffffffu ? v : (g_ram[w] & ~mask) | v;
 }
 
 /*
@@ -1801,6 +1926,7 @@ void xe_resolve(uint2 gid : SV_DispatchThreadID)
         return;
     }
     uint wpitch = dpitch ? dpitch : 32u;
+  [loop] for (uint sub = 0u; sub < XE_SS; sub++) {  /* every plane alike */
     uint word = 0u, wmask = 0u, word_addr = 0u;
     bool have = false;
     for (uint j = 0u; j < per; j++) {
@@ -1828,7 +1954,7 @@ void xe_resolve(uint2 gid : SV_DispatchThreadID)
         }
         for (uint s = s0; s < s0 + ns; s++) {
             c += rs_sample(g_edram, g_st, depth, ci, sfmt, wide, pitch, sxn,
-                           syn, uint(x), uint(y), s, raw);
+                           syn, uint(x), uint(y), s, sub, raw);
         }
         c /= float(ns);
         if (dswap) {
@@ -1845,12 +1971,12 @@ void xe_resolve(uint2 gid : SV_DispatchThreadID)
         } else {
             v = dst_pack(dfmt, c);
         }
-        if (lb >= 2u) {
-            g_ram[(addr & XE_RAM_MASK) >> 2] = gswap(v.x, dendian);
+        if (lb >= 2u) {                             /* (per is 1) */
+            rs_store(addr, gswap(v.x, dendian), 0xffffffffu, sub);
             if (lb == 3u) {
-                g_ram[((addr + 4u) & XE_RAM_MASK) >> 2] = gswap(v.y, dendian);
+                rs_store(addr + 4u, gswap(v.y, dendian), 0xffffffffu, sub);
             }
-            return;
+            break;
         }
         /* sub-dword: merge in the (unswapped) dword */
         uint sh = (addr & 3u) * 8u;
@@ -1861,10 +1987,9 @@ void xe_resolve(uint2 gid : SV_DispatchThreadID)
         have = true;
     }
     if (have) {
-        uint p = (word_addr & XE_RAM_MASK) >> 2;
-        uint cur = gswap(g_ram[p], dendian);
-        g_ram[p] = gswap((cur & ~wmask) | word, dendian);
+        rs_store(word_addr, gswap(word, dendian), gswap(wmask, dendian), sub);
     }
+  }
 }
 
 /* command-processor memory writes, in order, on the GPU timeline */
@@ -1895,18 +2020,100 @@ void xe_clear(uint2 gid : SV_DispatchThreadID)
                 uint ci = reg(g_st, src_sel == 0u ? 0x2001u : 0x2002u + src_sel);
                 bool wide = rt_wide((ci >> 16) & 0xfu);
                 uint a = edram_addr(ci & 0xfffu, pitch * sxn, xs, ys, wide);
-                g_edram[a] = reg(g_st, 0x231fu);    /* RB_COLOR_CLEAR_LO */
-                if (wide) {
-                    g_edram[(a + 1u) % XE_EDRAM_WORDS] = reg(g_st, 0x231eu);
+                uint a1 = (a + 1u) % XE_EDRAM_WORDS;
+                for (uint sub = 0u; sub < XE_SS; sub++) {
+                    /* RB_COLOR_CLEAR_LO, RB_COLOR_CLEAR */
+                    g_edram[a * XE_SS + sub] = reg(g_st, 0x231fu);
+                    if (wide) {
+                        g_edram[a1 * XE_SS + sub] = reg(g_st, 0x231eu);
+                    }
                 }
             }
             if (r.clear_depth) {
                 uint a = edram_daddr(reg(g_st, 0x2002u) & 0xfffu, pitch * sxn,
                                      xs, ys);
-                g_edram[a] = reg(g_st, 0x231du);    /* RB_DEPTH_CLEAR */
+                for (uint sub = 0u; sub < XE_SS; sub++) {
+                    g_edram[a * XE_SS + sub] = reg(g_st, 0x231du); /* RB_DEPTH_CLEAR */
+                }
             }
         }
     }
 }
+
+#if XE_SCALE > 1
+/*
+ * Start pages of the pool from guest RAM, before a resolve writes only
+ * part of them: every plane gets what the guest has.  r.x0 is the first
+ * guest page; the host dispatches (16, pages, 1).
+ */
+[RootSignature(XE_BASE_RS)]
+[numthreads(64, 1, 1)]
+void xe_hi_fill(uint2 gid : SV_DispatchThreadID)
+{
+    uint page = uint(r.x0) + gid.y;
+    uint at = g_vram[XE_PT_BASE + page];
+    if (at) {
+        uint v = g_ram[page * 1024u + gid.x];
+        for (uint sub = 0u; sub < XE_SS; sub++) {
+            g_vram[at + gid.x * XE_SS + sub] = v;
+        }
+    }
+}
+
+/*
+ * The EDRAM for the CPU: plane XE_SUB, into u0 (not guest RAM here, but
+ * the 1x copy of the EDRAM that the host then copies to g->edram).
+ */
+[RootSignature(XE_BASE_RS)]
+[numthreads(64, 1, 1)]
+void xe_ed_down(uint i : SV_DispatchThreadID)
+{
+    if (i < XE_EDRAM_WORDS) {
+        g_ram[i] = g_edram[i * XE_SS + XE_SUB];
+    }
+}
+
+/*
+ * ... and back from g->edram (u2 here): only the samples that are not what
+ * xe_ed_down last handed out were written by the CPU, the others keep
+ * their planes.
+ */
+[RootSignature(XE_BASE_RS)]
+[numthreads(64, 1, 1)]
+void xe_ed_up(uint i : SV_DispatchThreadID)
+{
+    if (i < XE_EDRAM_WORDS) {
+        uint v = g_vram[i];
+        if (v != g_ram[i]) {
+            g_ram[i] = v;
+            for (uint sub = 0u; sub < XE_SS; sub++) {
+                g_edram[i * XE_SS + sub] = v;
+            }
+        }
+    }
+}
+
+/*
+ * Scan-out at scale: de-tile the front buffer's viewport (x0, y0), x1 x y1
+ * guest pixels at byte address `copy`, pitch `clear_color`, into u1, a
+ * linear picture XE_SCALE times as large.
+ */
+[RootSignature(XE_BASE_RS)]
+[numthreads(8, 8, 1)]
+void xe_scanout(uint2 gid : SV_DispatchThreadID)
+{
+    uint w = uint(r.x1) * XE_SCALE, h = uint(r.y1) * XE_SCALE;
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    uint2 p = gid / XE_SCALE + uint2(uint(r.x0), uint(r.y0));
+    uint a = ((r.copy >> 2) + tiled_offset(p.x, p.y, r.clear_color, 2u)) &
+             (XE_RAM_MASK >> 2);
+    uint at = g_vram[XE_PT_BASE + (a >> 10)];
+    uint sub = (gid.y % XE_SCALE) * XE_SCALE + gid.x % XE_SCALE;
+    g_edram[gid.y * w + gid.x] =
+        (at ? g_vram[at + (a & 1023u) * XE_SS + sub] : g_ram[a]) & 0xffffffu;
+}
+#endif /* XE_SCALE > 1 */
 
 #endif /* XE_BASE */
