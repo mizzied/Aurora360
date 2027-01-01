@@ -50,15 +50,26 @@ static bool load_from(const wchar_t *dir)
     return create_instance != nullptr;
 }
 
-/* newest "Windows Kits\10\bin\10.*\x64" holding dxcompiler.dll */
+/* newest "bin\10.*\x64" of the installed Windows SDK holding dxcompiler.dll */
 static bool load_from_sdk(wchar_t *found, size_t found_len)
 {
-    const wchar_t *root = L"C:\\Program Files (x86)\\Windows Kits\\10\\bin";
+    wchar_t kits[MAX_PATH], root[MAX_PATH];
     wchar_t pattern[MAX_PATH], best[MAX_PATH] = L"", cand[MAX_PATH];
+    DWORD size = sizeof(kits);
     WIN32_FIND_DATAW fd;
     HANDLE h;
 
+    /* where the SDK installer put it, with a trailing backslash */
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,
+                     L"SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots",
+                     L"KitsRoot10", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY,
+                     nullptr, kits, &size) != ERROR_SUCCESS) {
+        return false;
+    }
+    _snwprintf(root, MAX_PATH, L"%lsbin", kits);
+    root[MAX_PATH - 1] = 0;
     _snwprintf(pattern, MAX_PATH, L"%ls\\10.*", root);
+    pattern[MAX_PATH - 1] = 0;
     h = FindFirstFileW(pattern, &fd);
     if (h == INVALID_HANDLE_VALUE) {
         return false;
