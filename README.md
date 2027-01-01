@@ -22,16 +22,18 @@ Aurora360 does not include any Microsoft code, keys or system software. You need
 
 ## Status
 
-Aurora360 is early. This is what has been run on Windows so far:
+Aurora360 is early and slow. This is what has been run on Windows so far, as of 1 January 2027:
 
 | | |
 |---|---|
 | Windows build | Builds cleanly with MSYS2 UCRT64 (GCC) |
+| Your console's boot chain | A Corona RGH2 NAND (dashboard 17559, CB 13121) boots through its own bootloaders, hypervisor and kernel, starts DashLaunch 3.21 and reaches the Xbox 360 dashboard |
+| Speed | About 2 fps with the software renderer and about 4 fps with Direct3D 12 when last measured |
 | XeLL Reloaded (homebrew) | Boots on the Corona board and reaches its menu: video, network, USB, the controller, and the key vault read from the NAND |
 | GPU on Direct3D 12 | Resolves, clears and draws run on the GPU and are checked against the software renderer at every start |
-| Corona board | XeLL detects it as a Corona; the boot chain has not run on it yet |
-| Your console's boot chain on Windows | Needs the 1BL key (see [Keys](#keys)); not run on Windows yet |
-| Games | Not tested on Windows yet |
+| Boot animation | Runs with the software renderer. With Direct3D 12 the console reports a hung GPU; `skip-bootanim=on` skips the animation |
+| Falcon and Jasper boards | Their boot chain has not been tested on Windows |
+| Games | Not tested yet |
 
 ## Features
 
@@ -46,6 +48,7 @@ Aurora360 is early. This is what has been run on Windows so far:
 
 - **Your NAND:** the console's own boot chain from your dump, with your 1BL key and CPU key.
 - **RGH consoles:** `glitch=on` lets CB_A accept a modified CB_B, as the glitch does on hardware. `rgh-patches=` applies the xeBuild patch file for your board (for example `patches_g2corona.bin`).
+- **Signature checks:** `rsa-bypass=on` makes the bootloader's RSA signature checks pass. Aurora360 does not include the public key they need, so a Corona RGH image needs this option to boot.
 - **Homebrew:** `-kernel` starts XeLL or another homebrew image the way a glitched console hands over to it. No 1BL key needed.
 
 **Direct3D 12 GPU** (`X360_GPU=d3d12`)
@@ -82,13 +85,13 @@ Never share your CPU key or your NAND dump: they identify your console.
 ## Building
 
 ```powershell
-git clone https://github.com/mizzied/aurora360
-cd aurora360
+git clone https://github.com/mizzied/Aurora360
+cd Aurora360
 powershell -ExecutionPolicy Bypass -File .\windows\setup-msys2.ps1
 powershell -ExecutionPolicy Bypass -File .\windows\build.ps1
 ```
 
-`setup-msys2.ps1` installs the compiler and libraries into MSYS2 (once; add `-WithXma` for FFmpeg and XMA audio). `build.ps1` builds `build-win\qemu-system-ppc64.exe`; add `-Reconfigure` after changing options.
+`setup-msys2.ps1` installs the compiler and libraries into MSYS2 (once; add `-WithXma` for FFmpeg and XMA audio). `build.ps1` builds `build-win\Aurora360.exe`; add `-Reconfigure` after changing options. It is a copy of `qemu-system-ppc64.exe`, the name QEMU gives the program, and both work the same.
 
 ## Running
 
@@ -104,7 +107,7 @@ Always give Aurora360 a **copy** of your NAND dump: it writes flash changes back
 **XeLL** (homebrew, no 1BL key):
 
 ```powershell
-.\build-win\qemu-system-ppc64.exe -M "xbox360,nand=nand-copy.bin,cpu-key=<CPU key>" -kernel xell-gggggg.bin -display sdl -serial stdio
+.\build-win\Aurora360.exe -M "xbox360,nand=nand-copy.bin,cpu-key=<CPU key>" -kernel xell-gggggg.bin -display sdl -serial stdio
 ```
 
 J-Runner ships XeLL Reloaded as `xeBuild\data\xell-gggggg.bin`.
@@ -112,8 +115,10 @@ J-Runner ships XeLL Reloaded as `xeBuild\data\xell-gggggg.bin`.
 **Your console's boot chain** (RGH console):
 
 ```powershell
-.\build-win\qemu-system-ppc64.exe -M "xbox360,nand=nand-copy.bin,onebl-key=<1BL key>,cpu-key=<CPU key>,glitch=on,rgh-patches=patches_g2corona.bin" -display sdl -serial stdio
+.\build-win\Aurora360.exe -M "xbox360,nand=nand-copy.bin,onebl-key=<1BL key>,cpu-key=<CPU key>,glitch=on,rsa-bypass=on,rgh-patches=patches_g2corona.bin,skip-bootanim=on" -display sdl -serial stdio
 ```
+
+`skip-bootanim=on` is there because the boot animation does not work with Direct3D 12 yet. To see the animation, leave it out and use the software renderer (`$env:X360_GPU = "soft"`).
 
 Add a hard disk with `-drive if=none,id=x360hdd,file=hdd.img,format=raw` (create one with `qemu-img create -f raw hdd.img 20G` and format it from the dashboard) and the network with `-netdev user,id=n0 -net nic,netdev=n0,model=xbox360-enet`.
 
@@ -128,11 +133,12 @@ Every machine option, device and environment variable is in [`docs/system/ppc/xb
 
 ## Performance
 
-Not measured on Windows yet. The CPU runs through QEMU's TCG translator: QEMU-360's fast recompiler (xrec) generates ARM64 code and is not available on x86-64 PCs, so expect the console's system software to run slowly until an x86-64 recompiler exists. GPU shaders are compiled the first time they are seen, which shows as short stutters.
+Slow: about 2 fps with the software renderer and about 4 fps with Direct3D 12 when last measured, so the dashboard is not comfortable to use yet. The CPU runs through QEMU's TCG translator: QEMU-360's fast recompiler (xrec) generates ARM64 code and is not available on x86-64 PCs. GPU shaders are compiled the first time they are seen, which shows as short stutters.
 
 ## Roadmap
 
-- Run the Corona boot chain end to end (needs the 1BL key)
+- Get the boot animation running on Direct3D 12
+- Make the dashboard fast enough to use, then try games
 - A texture cache and asynchronous shader compilation on Direct3D 12
 - Xbox controllers on Windows through XInput (the emulated pad has no Windows input yet)
 - An x86-64 recompiler for the CPU
@@ -162,7 +168,7 @@ Aurora360 is made by Mizzied, on top of these projects:
 
 ## Bugs
 
-Open an issue on this repository's [Issues](https://github.com/mizzied/aurora360/issues) page with what happened, your PC (CPU, GPU, Windows version), the command line you used (without your keys) and the output. Never post your CPU key, 1BL key or NAND dump.
+Open an issue on this repository's [Issues](https://github.com/mizzied/Aurora360/issues) page with what happened, your PC (CPU, GPU, Windows version), the command line you used (without your keys) and the output. Never post your CPU key, 1BL key or NAND dump.
 
 ## License
 
