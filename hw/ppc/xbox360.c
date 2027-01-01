@@ -246,6 +246,14 @@ struct Xbox360MachineState {
     QemuCond gpu_cond;
     bool gpu_kick, gpu_threaded;
     uint32_t gpu_seq;               /* counts kicks (qemu_idle_wait) */
+    /* display: see x360_picture_size and x360_show */
+    int mode_w, mode_h;             /* the guest's picture */
+    int64_t mode_at;                /* when it got that size */
+    QEMUBH *show_bh;
+    bool show_now;
+    int64_t shown_at;
+    unsigned shown;                 /* X360_PERF: pictures shown */
+    int64_t show_ns;                /* and the time that took */
     int cp_in_run;                  /* CP thread inside xe_cp_run (snapshots) */
     XenosGPU xg;                    /* renderer (shaders, EDRAM) */
     uint64_t cp_bin_mask, cp_bin_select;
@@ -4221,7 +4229,8 @@ static void x360_vbl_tick(void *opaque)
     uint32_t *mask = &s->gpu[0x6540 / 4];
     static uint64_t synced_draws;
     static unsigned still;                  /* vertical blanks since a flip */
-    bool flip;
+    bool flip, frame;
+    int win_w, win_h;
 
     s->vbl_count++;
     smc_ir_pump(s);
@@ -4245,7 +4254,8 @@ static void x360_vbl_tick(void *opaque)
      * Some programs (XeXMenu) draw every frame into the same front buffer.
      * They never flip, so go by the vertical blank while they draw.
      */
-    if (flip || (still >= 6 && s->xg.draws != synced_draws)) {
+    frame = flip || (still >= 6 && s->xg.draws != synced_draws);
+    if (frame) {
         synced_draws = s->xg.draws;
         xenos_capture_flip();               /* frame boundary for captures */
         x360_ram_dirty_sync();              /* CPU writes -> texture epochs */
@@ -4468,6 +4478,12 @@ static void x360_vbl_tick(void *opaque)
                         qatomic_xchg(&x360_jc_stat[1], 0) / dt,
                         qatomic_xchg(&x360_jc_clears, 0) / dt);
             }
+            fprintf(stderr, "perf shown: %.1f fps, %d x %d, %.2f ms each\n",
+                    s->shown / dt,
+                    s->shown ? qemu_console_get_width(s->con, 0) : 0,
+                    s->shown ? qemu_console_get_height(s->con, 0) : 0,
+                    s->show_ns / 1e6 / MAX(s->shown, 1));
+            s->shown = s->show_ns = 0;
             fprintf(stderr, "perf audio: loops %.1f/s host %.0f B/s\n",
                     qatomic_xchg(&xma_stat[5], 0) / dt,
                     qatomic_xchg(&xma_stat[6], 0) / dt);
@@ -4647,6 +4663,10 @@ static void x360_vbl_tick(void *opaque)
         }
         iic_raise(s, 2, X360_IRQ_GRAPHICS);
     }
+    if (frame && (qemu_console_get_window_size(s->con, &win_w, &win_h) ||
+                  CGETENV("X360_SHOW"))) {      /* as if there was a window */
+        qemu_bh_schedule(s->show_bh);
+    }
     /*
      * 60 Hz on a fixed grid: the next deadline follows the previous one,
      * not the (late) moment this tick ran, so lateness does not accumulate.
@@ -4660,6 +4680,67 @@ static void x360_vbl_tick(void *opaque)
             s->vbl_next = now + X360_VBL_NS;
         }
         timer_mod_ns(s->vbl_timer, s->vbl_next);
+    }
+}
+
+/*
+ * The size of the picture for the display: sc times the guest's w x h, or
+ * what fits into the window if that is less.  Then every pixel is one of
+ * the screen's, and there is less to copy.  After a change of the guest's
+ * mode, the window first gets the chance to follow it.
+ */
+static void x360_picture_size(Xbox360MachineState *s, int w, int h, int sc,
+                              int *out_w, int *out_h)
+{
+    int64_t now = get_clock();
+    int win_w, win_h, pw, ph;
+    bool window = qemu_console_get_window_size(s->con, &win_w, &win_h);
+
+    if (w != s->mode_w || h != s->mode_h) {
+        s->mode_w = w;
+        s->mode_h = h;
+        s->mode_at = now;
+        qemu_console_set_follows_window(s->con, false);
+    }
+    *out_w = w * sc;
+    *out_h = h * sc;
+    if (sc == 1 || !window || now - s->mode_at < 500 * SCALE_MS) {
+        return;
+    }
+    qemu_console_set_follows_window(s->con, true);
+    pw = win_w;
+    ph = (pw * h + w / 2) / w;
+    if (ph > win_h) {
+        ph = win_h;
+        pw = (ph * w + h / 2) / h;
+    }
+    if (pw < w * sc && ph < h * sc) {
+        *out_w = MAX(pw, 16);
+        *out_h = MAX(ph, 16);
+    }
+}
+
+/* one line of out_w pixels from two lines of w pixels, with linear filters */
+static void x360_stretch_line(uint32_t *out, int out_w, const uint32_t *l0,
+                              const uint32_t *l1, unsigned fy, int w)
+{
+    int64_t step = ((int64_t)w << 16) / out_w, at = step / 2 - 0x8000;
+
+    for (int x = 0; x < out_w; x++, at += step) {
+        int64_t p = MIN(MAX(at, 0), (int64_t)(w - 1) << 16);
+        int i = p >> 16, j = MIN(i + 1, w - 1);
+        unsigned fx = (p >> 8) & 0xff;
+        uint32_t v = 0;
+
+        for (int c = 0; c < 24; c += 8) {
+            unsigned a = ((l0[i] >> c) & 0xff) * (256 - fx) +
+                         ((l0[j] >> c) & 0xff) * fx;
+            unsigned b = ((l1[i] >> c) & 0xff) * (256 - fx) +
+                         ((l1[j] >> c) & 0xff) * fx;
+
+            v |= ((a * (256 - fy) + b * fy + 0x8000) >> 16) << c;
+        }
+        out[x] = v;
     }
 }
 
@@ -4689,13 +4770,18 @@ static bool gpu_gfx_update(void *opaque)
     size_t fbsize;
     /*
      * The host GPU may render more pixels than the guest asks for; the
-     * picture then is sc times as large, also while it shows something
-     * that exists only at the guest's resolution, so that the window does
-     * not change size.
+     * picture then is larger, also while it shows something that exists
+     * only at the guest's resolution, so that the window does not change
+     * size.
      */
-    int sc = xenos_metal_scale();
+    int sc = xenos_metal_scale(), pw, ph;
 
     if (CGETENV("X360_NOGFX")) {            /* debugging: no display copy */
+        return true;
+    }
+    /* x360_show has just shown it: nothing new since */
+    if (!s->show_now && s->shown_at &&
+        get_clock() - s->shown_at < 100 * SCALE_MS) {
         return true;
     }
 
@@ -4707,14 +4793,16 @@ static bool gpu_gfx_update(void *opaque)
         vx = vy = 0;
     }
     ds = qemu_console_surface(s->con);
-    if (!ds || surface_width(ds) != w * sc || surface_height(ds) != h * sc) {
-        qemu_console_resize(s->con, w * sc, h * sc);
+    x360_picture_size(s, w, h, sc, &pw, &ph);
+    if (!ds || surface_width(ds) != pw || surface_height(ds) != ph) {
+        qemu_console_resize(s->con, pw, ph);
         ds = qemu_console_surface(s->con);
-        xenos_metal_scanout(0, 0, 0, 0, 0, 0, NULL, 0);     /* draw it anew */
+        /* draw it anew */
+        xenos_metal_scanout(0, 0, 0, 0, 0, 0, 0, 0, NULL, 0);
     }
     if (!base) {
-        xenos_metal_scanout(0, 0, 0, 0, 0, 0, NULL, 0);     /* not shown */
-        memset(surface_data(ds), 0, surface_stride(ds) * h * sc);
+        xenos_metal_scanout(0, 0, 0, 0, 0, 0, 0, 0, NULL, 0);  /* not shown */
+        memset(surface_data(ds), 0, surface_stride(ds) * ph);
         qemu_console_update_full(s->con);
         return true;
     }
@@ -4738,7 +4826,7 @@ static bool gpu_gfx_update(void *opaque)
         int stride = surface_stride(ds);
         bool unlocked = false;
         XenosScanout scan = XENOS_SCANOUT_NONE;
-        g_autofree uint32_t *line = sc > 1 ? g_new(uint32_t, w) : NULL;
+        g_autofree uint32_t *small = NULL;  /* at the guest's resolution */
 
         if (keep_bql < 0) {
             keep_bql = getenv("X360_GFX_BQL") != NULL;
@@ -4748,10 +4836,15 @@ static bool gpu_gfx_update(void *opaque)
             unlocked = true;
         }
         if (sc > 1) {
-            scan = xenos_metal_scanout(base, tw, vx, vy, w, h, dst, stride);
+            scan = xenos_metal_scanout(base, tw, vx, vy, w, h, pw, ph, dst,
+                                       stride);
+            if (scan == XENOS_SCANOUT_NONE) {
+                small = g_new(uint32_t, w * h);
+            }
         }
         for (int oy = 0; oy < h && scan == XENOS_SCANOUT_NONE; oy++) {
-            uint32_t *to = line ? line : (uint32_t *)(dst + oy * stride);
+            uint32_t *to = small ? small + oy * w
+                                 : (uint32_t *)(dst + oy * stride);
             uint32_t *row = to - vx;
             int y = oy + vy;
             /* 32x32 tiled layout used by libxenon's console and D3D */
@@ -4768,15 +4861,13 @@ static bool gpu_gfx_update(void *opaque)
                     }
                 }
             }
-            if (line) {                     /* repeat every pixel */
-                uint32_t *out = (uint32_t *)(dst + oy * sc * stride);
-                for (int x = 0; x < w * sc; x++) {
-                    out[x] = line[x / sc];
-                }
-                for (int k = 1; k < sc; k++) {
-                    memcpy(dst + (oy * sc + k) * stride, out, w * sc * 4);
-                }
-            }
+        }
+        for (int y = 0; y < ph && small; y++) {
+            int64_t at = MAX((((int64_t)2 * y + 1) * h * 128) / ph - 128, 0);
+            int i = MIN(at >> 8, h - 1), j = MIN(i + 1, h - 1);
+
+            x360_stretch_line((uint32_t *)(dst + y * stride), pw,
+                              small + i * w, small + j * w, at & 0xff, w);
         }
         if (unlocked) {
             bql_lock();
@@ -4785,8 +4876,26 @@ static bool gpu_gfx_update(void *opaque)
             return true;
         }
     }
+    s->shown++;
     qemu_console_update_full(s->con);
     return true;
+}
+
+/*
+ * Show a frame when the guest flips to it.  The display's own refresh runs
+ * every 30 ms, which is half of the frames; it goes on for what changes
+ * without a flip.
+ */
+static void x360_show(void *opaque)
+{
+    Xbox360MachineState *s = opaque;
+    int64_t t0 = get_clock();
+
+    s->show_now = true;
+    qemu_console_hw_update(s->con);
+    s->show_now = false;
+    s->shown_at = get_clock();
+    s->show_ns += s->shown_at - t0;
 }
 
 static const GraphicHwOps gpu_gfx_ops = {
@@ -6768,6 +6877,7 @@ static void xbox360_init(MachineState *machine)
         s->edid_w = x360_modes[top].w;
         s->edid_h = x360_modes[top].h;
     }
+    s->show_bh = qemu_bh_new(x360_show, s);
     s->con = qemu_graphic_console_create(NULL, 0, &gpu_gfx_ops, s);
     qemu_input_handler_activate(
         qemu_input_handler_register(NULL, &x360_kbd_handler));

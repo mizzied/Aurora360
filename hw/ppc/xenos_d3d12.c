@@ -36,6 +36,7 @@
 
 #include "qemu/osdep.h"
 #define COBJMACROS
+#include <math.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include "qemu/bswap.h"
@@ -225,7 +226,7 @@ static struct {
         bool pending;
         struct XeScanKey {
             uint32_t base, pitch, epoch;
-            int vx, vy, w, h;
+            int vx, vy, w, h, out_w, out_h;
         } key, shown;               /* in rb, in the display's surface */
         uint64_t n, wait_ns, copy_ns;
     } scan;
@@ -1980,10 +1981,11 @@ static bool scan_buffers(uint64_t size)
 
 static bool scan_record(const struct XeScanKey *k)
 {
-    uint64_t size = (uint64_t)k->w * k->h * d.ss * 4;
+    uint64_t size = (uint64_t)k->out_w * k->out_h * 4;
     XeResolveArgs a = {
         .x0 = k->vx, .y0 = k->vy, .x1 = k->w, .y1 = k->h,
         .copy = k->base, .clear_color = k->pitch,
+        .clear_depth = k->out_w | k->out_h << 16,
     };
     ID3D12GraphicsCommandList *cl;
     ID3D12CommandList *lists[1];
@@ -2010,8 +2012,8 @@ static bool scan_record(const struct XeScanKey *k)
     ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &uav);
     base_bind(cl, 0, &a, d.ram, d.scan.out, d.ram_vram);
     ID3D12GraphicsCommandList_SetPipelineState(cl, d.scanout);
-    ID3D12GraphicsCommandList_Dispatch(cl, DIV_ROUND_UP(k->w * d.scale, 8),
-                                       DIV_ROUND_UP(k->h * d.scale, 8), 1);
+    ID3D12GraphicsCommandList_Dispatch(cl, DIV_ROUND_UP(k->out_w, 8),
+                                       DIV_ROUND_UP(k->out_h, 8), 1);
     b.Transition.pResource = d.scan.out;
     ID3D12GraphicsCommandList_ResourceBarrier(cl, 1, &b);
     ID3D12GraphicsCommandList_CopyBufferRegion(cl, d.scan.rb, 0, d.scan.out,
@@ -2034,64 +2036,77 @@ unsigned xenos_metal_scale(void)
 }
 
 XenosScanout xenos_metal_scanout(uint32_t base, unsigned pitch, int vx, int vy,
-                                 int w, int h, uint8_t *dst, int stride)
+                                 int w, int h, int out_w, int out_h,
+                                 uint8_t *dst, int stride)
 {
-    struct XeScanKey k = { .base = base, .pitch = pitch,
-                           .vx = vx, .vy = vy, .w = w, .h = h };
+    struct XeScanKey k = { .base = base, .pitch = pitch, .vx = vx, .vy = vy,
+                           .w = w, .h = h, .out_w = out_w, .out_h = out_h };
     uint64_t len = (uint64_t)pitch * ((vy + h + 31) & ~31) * 4;
-    size_t line = (size_t)w * d.scale * 4;
-    bool ok = true;
-    int64_t t0;
+    size_t line = (size_t)out_w * 4;
+    XenosScanout ret = XENOS_SCANOUT_SAME;
 
     if (!d.on || d.scale == 1) {
         return XENOS_SCANOUT_NONE;
     }
-    qemu_rec_mutex_lock(&d.lock);
-    if (!base || !hi_range(base, len)) {
-        memset(&d.scan.shown, 0, sizeof(d.scan.shown));
-        d.scan.key.w = 0;                   /* one under way is stale */
-        qemu_rec_mutex_unlock(&d.lock);
-        return XENOS_SCANOUT_NONE;
-    }
-    if (!d.scan.pending) {
-        k.epoch = x360_ram_written_epoch(base, len);
-        if (!memcmp(&k, &d.scan.shown, sizeof(k))) {
+    for (;;) {
+        bool ok = true;
+        int64_t t0;
+
+        qemu_rec_mutex_lock(&d.lock);
+        if (!base || !hi_range(base, len)) {
+            memset(&d.scan.shown, 0, sizeof(d.scan.shown));
+            d.scan.key.w = 0;               /* one under way is stale */
             qemu_rec_mutex_unlock(&d.lock);
-            return XENOS_SCANOUT_SAME;
+            return XENOS_SCANOUT_NONE;
         }
-        /* the resolves that made the picture go first */
-        if (d.hi_maps->len && list_open()) {
-            hi_table();
+        if (!d.scan.pending) {
+            k.epoch = x360_ram_written_epoch(base, len);
+            if (!memcmp(&k, &d.scan.shown, sizeof(k))) {
+                qemu_rec_mutex_unlock(&d.lock);
+                return ret;
+            }
+            /* the resolves that made the picture go first */
+            if (d.hi_maps->len && list_open()) {
+                hi_table();
+            }
+            submit();
+            ok = scan_record(&k);
         }
-        submit();
-        ok = scan_record(&k);
-    }
-    qemu_rec_mutex_unlock(&d.lock);
-    if (!ok) {
-        return XENOS_SCANOUT_NONE;
-    }
-    /* not ready in a moment: the next refresh gets it */
-    t0 = get_clock();
-    if (ID3D12Fence_GetCompletedValue(d.scan.fence) < d.scan.fence_val) {
-        ID3D12Fence_SetEventOnCompletion(d.scan.fence, d.scan.fence_val,
-                                         d.scan.ev);
-        WaitForSingleObject(d.scan.ev, SCAN_WAIT_MS);
+        qemu_rec_mutex_unlock(&d.lock);
+        if (!ok) {
+            return XENOS_SCANOUT_NONE;
+        }
+        /*
+         * Not ready in a moment: the next refresh gets it.  With a picture
+         * from the last refresh in hand, the new one is only started.
+         */
+        t0 = get_clock();
         if (ID3D12Fence_GetCompletedValue(d.scan.fence) < d.scan.fence_val) {
-            return XENOS_SCANOUT_SAME;
+            if (ret == XENOS_SCANOUT_NEW) {
+                return ret;
+            }
+            ID3D12Fence_SetEventOnCompletion(d.scan.fence, d.scan.fence_val,
+                                             d.scan.ev);
+            WaitForSingleObject(d.scan.ev, SCAN_WAIT_MS);
+            if (ID3D12Fence_GetCompletedValue(d.scan.fence) <
+                d.scan.fence_val) {
+                return ret;
+            }
         }
+        d.scan.wait_ns += get_clock() - t0;
+        d.scan.pending = false;
+        if (d.scan.key.w != w || d.scan.key.h != h ||
+            d.scan.key.out_w != out_w || d.scan.key.out_h != out_h) {
+            continue;                       /* not what is shown now */
+        }
+        t0 = get_clock();
+        for (int y = 0; y < out_h; y++) {
+            memcpy(dst + (size_t)y * stride, d.scan.map + y * line, line);
+        }
+        d.scan.copy_ns += get_clock() - t0;
+        d.scan.shown = d.scan.key;
+        ret = XENOS_SCANOUT_NEW;
     }
-    d.scan.wait_ns += get_clock() - t0;
-    d.scan.pending = false;
-    if (d.scan.key.w != w || d.scan.key.h != h) {
-        return XENOS_SCANOUT_SAME;          /* not what is shown now */
-    }
-    t0 = get_clock();
-    for (int y = 0; y < h * (int)d.scale; y++) {
-        memcpy(dst + (size_t)y * stride, d.scan.map + y * line, line);
-    }
-    d.scan.copy_ns += get_clock() - t0;
-    d.scan.shown = d.scan.key;
-    return XENOS_SCANOUT_NEW;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2861,7 +2876,9 @@ static bool hires_selftest(XenosGPU *g, uint32_t dst, uint32_t *planes,
     uint32_t *R = g->regs, *ram = (uint32_t *)(d.ram_ptr + dst);
     unsigned s = d.scale;
     struct XeScanKey k = { .base = dst, .pitch = 64, .vx = 5, .vy = 3,
-                           .w = 50, .h = 20 };
+                           .w = 50, .h = 20, .out_w = 50 * s,
+                           .out_h = 20 * s };
+    float step_x, step_y;
 
     R[0x2000] = 64;
     R[0x2001] = 0;
@@ -2903,6 +2920,43 @@ static bool hires_selftest(XenosGPU *g, uint32_t dst, uint32_t *planes,
             error_report("xenos-d3d12: scan-out self-test: (%u, %u): GPU "
                          "%08x, software %08x", x, y, a, b);
             return false;
+        }
+    }
+
+    /* and made smaller, for a window: averages of what a pixel covers */
+    k.out_w = 37 * s;
+    k.out_h = 11 * s;
+    step_x = 50.0f / 37;
+    step_y = 20.0f / 11;
+    if (!scan_record(&k)) {
+        return false;
+    }
+    ID3D12Fence_SetEventOnCompletion(d.scan.fence, d.scan.fence_val, d.scan.ev);
+    WaitForSingleObject(d.scan.ev, INFINITE);
+    d.scan.pending = false;
+    for (unsigned i = 0; i < k.out_w * k.out_h; i++) {
+        float x0 = i % k.out_w * step_x, y0 = i / k.out_w * step_y;
+        uint32_t a = ((uint32_t *)d.scan.map)[i];
+
+        for (unsigned c = 0; c < 24; c += 8) {
+            float sum = 0;
+
+            for (int y = y0; y < y0 + step_y && y < k.h * s; y++) {
+                for (int x = x0; x < x0 + step_x && x < k.w * s; x++) {
+                    uint32_t v = ref[(y + k.vy * s) * 64 * s + x + k.vx * s];
+
+                    sum += ((v >> c) & 0xff) *
+                           (MIN(x0 + step_x, x + 1) - MAX(x0, x)) *
+                           (MIN(y0 + step_y, y + 1) - MAX(y0, y));
+                }
+            }
+            sum /= step_x * step_y;
+            if (fabsf(sum - ((a >> c) & 0xff)) > 1.0f) {
+                error_report("xenos-d3d12: scan-out self-test: smaller, pixel "
+                             "%u: GPU %08x, software %.1f at bit %u", i, a,
+                             sum, c);
+                return false;
+            }
         }
     }
     return true;

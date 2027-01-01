@@ -80,6 +80,15 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
     return NULL;
 }
 
+/* the device may make its picture for the window's size */
+static void sdl2_tell_size(struct sdl2_console *scon)
+{
+    int w, h;
+
+    SDL_GetWindowSize(scon->real_window, &w, &h);
+    qemu_console_set_window_size(scon->dcl.con, w, h);
+}
+
 /*
  * The window is as large as the guest's picture, unless that does not fit
  * on the screen: then it is the largest one that does, in the middle of
@@ -114,6 +123,7 @@ static void sdl2_window_fit(struct sdl2_console *scon)
     }
 #endif
     SDL_SetWindowSize(scon->real_window, w, h);
+    sdl2_tell_size(scon);
 }
 
 void sdl2_window_create(struct sdl2_console *scon)
@@ -146,6 +156,8 @@ void sdl2_window_create(struct sdl2_console *scon)
                                          flags);
     if (!gui_fullscreen) {
         sdl2_window_fit(scon);
+    } else {
+        sdl2_tell_size(scon);
     }
     if (scon->opengl) {
         const char *driver = "opengl";
@@ -191,11 +203,12 @@ void sdl2_window_destroy(struct sdl2_console *scon)
     }
     SDL_DestroyWindow(scon->real_window);
     scon->real_window = NULL;
+    qemu_console_set_window_size(scon->dcl.con, 0, 0);
 }
 
 void sdl2_window_resize(struct sdl2_console *scon)
 {
-    if (!scon->real_window) {
+    if (!scon->real_window || qemu_console_follows_window(scon->dcl.con)) {
         return;
     }
 
@@ -472,7 +485,7 @@ static void handle_keydown(SDL_Event *ev)
             }
             break;
         case SDL_SCANCODE_0:
-            sdl2_window_resize(scon);
+            sdl2_window_fit(scon);
             if (!scon->opengl) {
                 /* re-create scon->texture */
                 sdl2_2d_switch(&scon->dcl, scon->surface);
@@ -639,6 +652,9 @@ static void handle_windowevent(SDL_Event *ev)
     }
 
     switch (ev->window.event) {
+    case SDL_WINDOWEVENT_SIZE_CHANGED:
+        sdl2_tell_size(scon);
+        break;
     case SDL_WINDOWEVENT_RESIZED:
         {
             QemuUIInfo info = {

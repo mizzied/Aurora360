@@ -2096,23 +2096,50 @@ void xe_ed_up(uint i : SV_DispatchThreadID)
 /*
  * Scan-out at scale: de-tile the front buffer's viewport (x0, y0), x1 x y1
  * guest pixels at byte address `copy`, pitch `clear_color`, into u1, a
- * linear picture XE_SCALE times as large.
+ * linear picture of clear_depth & 0xffff x clear_depth >> 16 pixels.  That
+ * is XE_SCALE times as large, or smaller: then a pixel is the average of
+ * what it covers.
  */
+uint scan_pixel(uint2 s)
+{
+    uint2 p = s / XE_SCALE + uint2(uint(r.x0), uint(r.y0));
+    uint a = ((r.copy >> 2) + tiled_offset(p.x, p.y, r.clear_color, 2u)) &
+             (XE_RAM_MASK >> 2);
+    uint at = g_vram[XE_PT_BASE + (a >> 10)];
+    uint sub = (s.y % XE_SCALE) * XE_SCALE + s.x % XE_SCALE;
+    return (at ? g_vram[at + (a & 1023u) * XE_SS + sub] : g_ram[a]) &
+           0xffffffu;
+}
+
 [RootSignature(XE_BASE_RS)]
 [numthreads(8, 8, 1)]
 void xe_scanout(uint2 gid : SV_DispatchThreadID)
 {
-    uint w = uint(r.x1) * XE_SCALE, h = uint(r.y1) * XE_SCALE;
-    if (gid.x >= w || gid.y >= h) {
+    uint2 src = uint2(uint(r.x1), uint(r.y1)) * XE_SCALE;
+    uint2 size = uint2(r.clear_depth & 0xffffu, r.clear_depth >> 16);
+    if (gid.x >= size.x || gid.y >= size.y) {
         return;
     }
-    uint2 p = gid / XE_SCALE + uint2(uint(r.x0), uint(r.y0));
-    uint a = ((r.copy >> 2) + tiled_offset(p.x, p.y, r.clear_color, 2u)) &
-             (XE_RAM_MASK >> 2);
-    uint at = g_vram[XE_PT_BASE + (a >> 10)];
-    uint sub = (gid.y % XE_SCALE) * XE_SCALE + gid.x % XE_SCALE;
-    g_edram[gid.y * w + gid.x] =
-        (at ? g_vram[at + (a & 1023u) * XE_SS + sub] : g_ram[a]) & 0xffffffu;
+    if (size.x == src.x && size.y == src.y) {
+        g_edram[gid.y * size.x + gid.x] = scan_pixel(gid);
+        return;
+    }
+    float2 step = float2(src) / float2(size);
+    float2 a = float2(gid) * step, b = a + step;
+    uint2 i0 = uint2(a), i1 = min(uint2(ceil(b)), src);
+    float3 sum = 0.0;
+    float total = 0.0;
+    for (uint y = i0.y; y < i1.y; y++) {
+        float wy = min(b.y, float(y + 1u)) - max(a.y, float(y));
+        for (uint x = i0.x; x < i1.x; x++) {
+            float wt = wy * (min(b.x, float(x + 1u)) - max(a.x, float(x)));
+            uint c = scan_pixel(uint2(x, y));
+            sum += wt * float3(c & 0xffu, (c >> 8) & 0xffu, c >> 16);
+            total += wt;
+        }
+    }
+    uint3 c = uint3(sum / total + 0.5);
+    g_edram[gid.y * size.x + gid.x] = c.x | (c.y << 8) | (c.z << 16);
 }
 #endif /* XE_SCALE > 1 */
 

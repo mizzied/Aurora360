@@ -376,6 +376,16 @@ int qemu_console_get_index(QemuConsole *con);
 uint32_t qemu_console_get_head(QemuConsole *con);
 int qemu_console_get_width(QemuConsole *con, int fallback);
 int qemu_console_get_height(QemuConsole *con, int fallback);
+/*
+ * The size of the window that shows the console, for a device that scales
+ * its picture itself: it is no request for another guest mode (that is
+ * qemu_console_set_ui_info).  False if there is no such window.
+ */
+bool qemu_console_get_window_size(QemuConsole *con, int *width, int *height);
+void qemu_console_set_window_size(QemuConsole *con, int width, int height);
+/* The picture's size comes from the window: do not resize that to fit it. */
+bool qemu_console_follows_window(QemuConsole *con);
+void qemu_console_set_follows_window(QemuConsole *con, bool follows);
 /* Return the low-level window id for the console */
 int qemu_console_get_window_id(QemuConsole *con);
 /* Set the low-level window id for the console */

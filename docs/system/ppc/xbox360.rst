@@ -351,7 +351,8 @@ Display
 ``X360_D3D12_SCALE=<n>``
   Internal resolution of the Direct3D 12 backend: render ``n`` x ``n``
   pixels (1 to 3, default 1) for each of the guest's and show a picture
-  that much larger.  Guest memory keeps the guest's resolution, and so do
+  that much larger, or as large as the window if that is smaller (SDL
+  only).  Guest memory keeps the guest's resolution, and so do
   textures the guest did not render, such as the glyphs of its text.  Use
   it with ``X360_FIXED_EDID=1``: otherwise the larger window asks the guest
   for a larger display mode.
@@ -471,7 +472,8 @@ behaviour and performance.
 
 ``X360_IDLE_FUTEX=1``
   Sleep in priority hints by waiting on an address rather than with
-  ``nanosleep``.
+  ``nanosleep``.  That is what Windows does anyway, where a ``nanosleep``
+  takes 1 to 2 ms; there ``X360_IDLE_NANOSLEEP=1`` turns it off.
 
 ``X360_XREC_<feature>=0``
   Turn off one xrec feature: ``FP`` and ``VMX`` (floating point and vector
@@ -495,7 +497,10 @@ Diagnostics
 Counters and timelines:
 
 ``X360_PERF=1``
-  Print execution, TLB, interrupt and GPU counters every two seconds.
+  Print execution, TLB, interrupt and GPU counters every two seconds.  The
+  log is written in blocks, so its last lines are lost if QEMU is killed.
+  ``X360_SHOW=1`` gives every frame to the display even if there is no
+  window, to measure what that costs.
 
 ``X360_TIMELINE=1``
   Print host-time events for frame pacing.

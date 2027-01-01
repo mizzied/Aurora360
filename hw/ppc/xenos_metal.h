@@ -53,15 +53,18 @@ extern int xenos_metal_vsconc;       /* X360_CTL vsconc=0|1 */
 unsigned xenos_metal_scale(void);
 /*
  * The front buffer at that scale: w x h guest pixels at (vx, vy) of the
- * tiled 32bpp surface at base (pitch in pixels), into dst.  Call it
- * without the BQL; only the display thread may.
+ * tiled 32bpp surface at base (pitch in pixels), into dst, as out_w x out_h
+ * pixels (w and h times the scale, or smaller).  Call it without the BQL;
+ * only the display thread may.
  */
 XenosScanout xenos_metal_scanout(uint32_t base, unsigned pitch, int vx, int vy,
-                                 int w, int h, uint8_t *dst, int stride);
+                                 int w, int h, int out_w, int out_h,
+                                 uint8_t *dst, int stride);
 #else
 static inline unsigned xenos_metal_scale(void) { return 1; }
 static inline XenosScanout xenos_metal_scanout(uint32_t base, unsigned pitch,
                                                int vx, int vy, int w, int h,
+                                               int out_w, int out_h,
                                                uint8_t *dst, int stride)
 {
     return XENOS_SCANOUT_NONE;

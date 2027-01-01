@@ -28,7 +28,7 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 |---|---|
 | Windows build | Builds cleanly with MSYS2 UCRT64 (GCC) |
 | Your console's boot chain | A Corona RGH2 NAND (dashboard 17559, CB 13121) boots through its own bootloaders, hypervisor and kernel, starts DashLaunch 3.21 and reaches the Xbox 360 dashboard |
-| Speed | With Direct3D 12 on an RTX 5070 and a Ryzen 7 9800X3D: the dashboard at its full 60 fps, the boot animation at about 30. From pressing Play, the dashboard is up after about 32 seconds, or 19 without the boot animation. About 2 fps with the software renderer when last measured |
+| Speed | With Direct3D 12 on an RTX 5070 and a Ryzen 7 9800X3D: the dashboard at its full 60 fps, also at 2x and 3x internal resolution, and every frame reaches the window; the boot animation mostly at 50 to 60. The dashboard is up after about 28 seconds, or 16 without the boot animation. About 2 fps with the software renderer when last measured |
 | XeLL Reloaded (homebrew) | Boots on the Corona board and reaches its menu: video, network, USB, the controller, and the key vault read from the NAND |
 | GPU on Direct3D 12 | Resolves, clears and draws, including 2x and 4x MSAA, run on the GPU and are checked at every start. Memory-export draws still run in software |
 | Homebrew on the hard disk | From a hard disk image made by the launcher: XeXMenu 1.2 is listed with the games in the dashboard, starts, and its menu works with the controller. Without a profile on the console, a sign-in box over a black screen comes first: press B. Simple 360 NAND Flasher also runs, started by DashLaunch's `launch.ini` |
@@ -152,9 +152,9 @@ Every machine option, device and environment variable is in [`docs/system/ppc/xb
 
 ## Performance
 
-With Direct3D 12 on an RTX 5070 and a Ryzen 7 9800X3D, the dashboard runs at its full 60 fps and the boot animation at about 30 fps. The software renderer ran at about 2 fps when last measured. The CPU runs through QEMU's TCG translator: QEMU-360's fast recompiler (xrec) generates ARM64 code and is not available on x86-64 PCs. GPU shaders are compiled the first time they are ever seen, which shows as stutters, and as a pause of several seconds in the first boot animation.
+With Direct3D 12 on an RTX 5070 and a Ryzen 7 9800X3D, the dashboard runs at its full 60 fps and most of the boot animation at 50 to 60, and the window shows each of those frames. The software renderer ran at about 2 fps when last measured. The CPU runs through QEMU's TCG translator: QEMU-360's fast recompiler (xrec) generates ARM64 code and is not available on x86-64 PCs. GPU shaders are compiled the first time they are ever seen, which shows as stutters, and as a pause of several seconds in the first boot animation.
 
-An internal resolution of 2x or 3x costs the graphics card four or nine times the work. On the RTX 5070, with a game running next to it, the dashboard ran at 57 to 59 fps at 2x and at 47 to 50 at 3x; the last seconds of the boot animation, which are full-screen effects, dropped from about 30 fps to about 17 at 2x.
+An internal resolution of 2x or 3x costs the graphics card four or nine times the work. On the RTX 5070 the dashboard keeps its 60 fps at 3x, in a window and full screen, with the card a little under half busy. The last seconds of the boot animation are full-screen effects and do not: they drop to about 25 fps at 2x and about 12 at 3x. The graphics card scales the picture to the window's size, so nothing larger than that is copied.
 
 ## Roadmap
 

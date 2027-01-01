@@ -1344,6 +1344,29 @@ int qemu_console_get_width(QemuConsole *con, int fallback)
     }
 }
 
+bool qemu_console_get_window_size(QemuConsole *con, int *width, int *height)
+{
+    *width = con->window_w;
+    *height = con->window_h;
+    return con->window_w > 0 && con->window_h > 0;
+}
+
+void qemu_console_set_window_size(QemuConsole *con, int width, int height)
+{
+    con->window_w = width;
+    con->window_h = height;
+}
+
+bool qemu_console_follows_window(QemuConsole *con)
+{
+    return con->follows_window;
+}
+
+void qemu_console_set_follows_window(QemuConsole *con, bool follows)
+{
+    con->follows_window = follows;
+}
+
 int qemu_console_get_height(QemuConsole *con, int fallback)
 {
     if (con == NULL) {
