@@ -80,6 +80,42 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
     return NULL;
 }
 
+/*
+ * The window is as large as the guest's picture, unless that does not fit
+ * on the screen: then it is the largest one that does, in the middle of
+ * the screen and with the same aspect ratio.
+ */
+static void sdl2_window_fit(struct sdl2_console *scon)
+{
+    int w = surface_width(scon->surface), h = surface_height(scon->surface);
+#if SDL_VERSION_ATLEAST(2, 0, 5)
+    int top = 0, left = 0, bottom = 0, right = 0;
+    int display = SDL_GetWindowDisplayIndex(scon->real_window);
+    SDL_Rect r;
+
+    if (display >= 0 && !SDL_GetDisplayUsableBounds(display, &r)) {
+        SDL_GetWindowBordersSize(scon->real_window, &top, &left, &bottom,
+                                 &right);
+        r.x += left;
+        r.y += top;
+        r.w -= left + right;
+        r.h -= top + bottom;
+        if (r.w > 0 && r.h > 0 && (w > r.w || h > r.h)) {
+            if ((int64_t)w * r.h > (int64_t)h * r.w) {
+                h = MAX((int64_t)h * r.w / w, 1);
+                w = r.w;
+            } else {
+                w = MAX((int64_t)w * r.h / h, 1);
+                h = r.h;
+            }
+            SDL_SetWindowPosition(scon->real_window, r.x + (r.w - w) / 2,
+                                  r.y + (r.h - h) / 2);
+        }
+    }
+#endif
+    SDL_SetWindowSize(scon->real_window, w, h);
+}
+
 void sdl2_window_create(struct sdl2_console *scon)
 {
     int flags = 0;
@@ -108,6 +144,9 @@ void sdl2_window_create(struct sdl2_console *scon)
                                          surface_width(scon->surface),
                                          surface_height(scon->surface),
                                          flags);
+    if (!gui_fullscreen) {
+        sdl2_window_fit(scon);
+    }
     if (scon->opengl) {
         const char *driver = "opengl";
 
@@ -160,9 +199,7 @@ void sdl2_window_resize(struct sdl2_console *scon)
         return;
     }
 
-    SDL_SetWindowSize(scon->real_window,
-                      surface_width(scon->surface),
-                      surface_height(scon->surface));
+    sdl2_window_fit(scon);
 }
 
 static void sdl2_redraw(struct sdl2_console *scon)
