@@ -80,16 +80,25 @@ try {
 foreach ($dll in $dlls) { Copy-Item -Force $dll $build }
 Write-Host "Copied $(@($dlls).Count) DLLs from MSYS2"
 
-# The launcher, with the C# compiler that comes with Windows.
-$csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+# The launcher, a small Rust program (windows\launcher).
 $launcher = Join-Path $build "Aurora360 Launcher.exe"
-if (Test-Path $csc) {
-    & $csc /nologo /target:winexe /platform:x64 /optimize+ "/out:$launcher" `
-        /r:System.dll /r:System.Core.dll /r:System.Drawing.dll `
-        /r:System.Windows.Forms.dll /r:System.Security.dll `
-        (Join-Path $src "windows\launcher\*.cs")
-    if ($LASTEXITCODE -ne 0) { throw "launcher build failed ($LASTEXITCODE)" }
+$cargo = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+if (-not $cargo) { $cargo = Join-Path $env:USERPROFILE ".cargo\bin\cargo.exe" }
+if (Test-Path $cargo) {
+    Push-Location (Join-Path $src "windows\launcher")
+    # As in .cargo\config.toml, and without this PC's folder names in the
+    # program's error messages.
+    $env:CARGO_ENCODED_RUSTFLAGS = @("-C", "target-feature=+crt-static",
+        "--remap-path-prefix=$env:USERPROFILE=~", "--remap-path-prefix=$src=.") -join [char]0x1f
+    try {
+        & $cargo build --release --locked --target-dir "$build\launcher"
+        if ($LASTEXITCODE -ne 0) { throw "launcher build failed ($LASTEXITCODE)" }
+    } finally {
+        Remove-Item Env:CARGO_ENCODED_RUSTFLAGS
+        Pop-Location
+    }
+    Copy-Item -Force "$build\launcher\release\aurora360-launcher.exe" $launcher
     Write-Host "Built $launcher"
 } else {
-    Write-Warning "No .NET Framework C# compiler: launcher not built"
+    Write-Warning "Rust is not installed (https://rustup.rs): launcher not built"
 }

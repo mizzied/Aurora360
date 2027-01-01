@@ -27,9 +27,11 @@ toolchain.
 
 `build.ps1` also copies the MSYS2 DLLs it needs next to it, so it runs
 without MSYS2 on `PATH`, and builds `build-win\Aurora360 Launcher.exe` from
-`windows\launcher` with the C# compiler of .NET Framework 4,
-which Windows includes.  The launcher keeps its settings, its copy of the
-NAND and its logs in `%LOCALAPPDATA%\Aurora360`.  Machine options (NAND dump, keys, disks, network) are in
+`windows\launcher`, a small Rust program.  That needs Rust
+(<https://rustup.rs>, with the Visual Studio C++ build tools); without it
+the launcher is left out.  The first build downloads the `windows` crates.
+The launcher keeps its settings, its copy of the NAND and its logs in
+`%LOCALAPPDATA%\Aurora360` (or in `AURORA360_HOME`).  Machine options (NAND dump, keys, disks, network) are in
 `docs/system/ppc/xbox360.rst`.
 
 ## State of the port
