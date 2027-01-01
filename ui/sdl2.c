@@ -128,6 +128,8 @@ void sdl2_window_create(struct sdl2_console *scon)
 #endif
     } else {
         /* The SDL renderer is only used by sdl2-2D, when OpenGL is disabled */
+        /* smooth when the window and the guest's picture differ in size */
+        SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
         scon->real_renderer = SDL_CreateRenderer(scon->real_window, -1, 0);
     }
 
