@@ -12,10 +12,13 @@ software you need a NAND dump and keys from your own console.
 Supported hosts
 ---------------
 
-The machine is built and tested on macOS on Apple silicon (arm64) only.
-The Xenos GPU renders through Metal; without it, rendering falls back to
-a much slower software renderer.  The ``xrec`` recompiler generates
-AArch64 code and is only available on arm64 hosts.
+QEMU-360, where the machine comes from, builds and tests it on macOS on
+Apple silicon (arm64), where the Xenos GPU renders through Metal.
+Aurora360 builds and tests it on Windows (x86-64), where the GPU can render
+through Direct3D 12 (``X360_GPU=d3d12``); ``windows/README.md`` describes
+that build and its switches.  Without either, rendering falls back to a
+much slower software renderer.  The ``xrec`` recompiler generates AArch64
+code and is only available on arm64 hosts.
 
 Emulated devices
 ----------------

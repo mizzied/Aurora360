@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Build qemu-system-ppc64 for macOS on Apple silicon and, optionally,
-# publish it as a GitHub release.  Run it by hand from the Actions tab
-# ("Run workflow"), giving the version to release, e.g. v0.1.0.
+# Build Aurora360 (qemu-system-ppc64) for macOS on Apple silicon and,
+# optionally, publish it as a GitHub release.  Run it by hand from the
+# Actions tab ("Run workflow"), giving the version to release, e.g. v0.1.0.
 
 name: Build macOS arm64
 
@@ -33,7 +33,7 @@ concurrency:
 
 env:
   VERSION: ${{ inputs.version }}
-  PKG: QEMU-360-${{ inputs.version }}-macos-arm64
+  PKG: Aurora360-${{ inputs.version }}-macos-arm64
 
 jobs:
   build:
@@ -104,8 +104,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > notes.md <<NOTES
-          qemu-system-ppc64 with the Xbox 360 machine, built for macOS on
-          Apple silicon from ${GITHUB_SHA}.
+          Aurora360 (qemu-system-ppc64 with the Xbox 360 machine), built for
+          macOS on Apple silicon from ${GITHUB_SHA}.
 
           Unzip it and run \`bin/qemu-system-ppc64 -M xbox360,...\`;
           README.rst describes the machine and its options.  The binaries
@@ -116,5 +116,5 @@ jobs:
           [ "${{ inputs.prerelease }}" = true ] && flags="--prerelease"
           gh release create "$VERSION" "$PKG.zip" "$PKG.zip.sha256" \
               --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "QEMU-360 $VERSION" --notes-file notes.md \
+              --title "Aurora360 $VERSION" --notes-file notes.md \
               --generate-notes $flags
