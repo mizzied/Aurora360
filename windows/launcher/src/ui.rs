@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 // The layout, in 1/96 inch
 const W: i32 = 680;
-const H: i32 = 590;
+const H: i32 = 618;
 const SKY: i32 = 132;
 const LEFT: i32 = 132;
 const RIGHT: i32 = 652;
@@ -40,8 +40,9 @@ const PATCHES_Y: i32 = 304;
 const HDD_Y: i32 = 360;
 const LINKS_Y: i32 = 391;
 const GPU_Y: i32 = 420;
-const CHECKS_Y: i32 = 448;
-const BOTTOM_Y: i32 = 488;
+const SCALE_Y: i32 = 448;
+const CHECKS_Y: i32 = 476;
+const BOTTOM_Y: i32 = 516;
 
 const ENDED: u32 = WM_APP + 1;
 const ADDED: u32 = WM_APP + 2;
@@ -80,6 +81,7 @@ struct Ui {
     add: Cell<HWND>,
     card: Cell<HWND>,
     software: Cell<HWND>,
+    resolution: Cell<[HWND; 3]>,
     skip: Cell<HWND>,
     full: Cell<HWND>,
     network: Cell<HWND>,
@@ -209,6 +211,14 @@ impl Ui {
         let t = "&Graphics card (Direct3D 12)";
         self.card.set(check(Kind::Radio, t, s.gpu, true));
         self.software.set(check(Kind::Radio, "Soft&ware (very slow)", !s.gpu, false));
+        self.control(Kind::Label, "Resolution", true);
+        let names = ["As on the c&onsole", "&2x (1440p)", "&3x (4K, needs a fast card)"];
+        let mut n = 0;
+        self.resolution.set(names.map(|t| {
+            n += 1;
+            check(Kind::Radio, t, s.scale == n, n == 1)
+        }));
+        self.graphics_changed();
         let t = "S&kip the boot animation";
         self.skip.set(check(Kind::Check, t, s.skip_anim, true));
         self.full.set(check(Kind::Check, "&Full screen", s.full_screen, true));
@@ -218,6 +228,13 @@ impl Ui {
         self.reset.set(self.control(Kind::Link, t, true));
         self.play.set(self.control(Kind::Play, "Pla&y", true));
         self.mask();
+        for h in self.resolution.get() {
+            self.tip(
+                h,
+                "Draws more pixels than the console does. Shapes and their edges get sharper; \
+                 text and pictures keep the detail they have.",
+            );
+        }
         self.tip(
             self.full.get(),
             "The picture fills the screen. Ctrl+Alt+F switches between full screen and a window.",
@@ -257,6 +274,13 @@ impl Ui {
             };
             send(t, TTM_ADDTOOLW, 0, &raw const info as isize);
             send(t, TTM_SETMAXTIPWIDTH, 0, px(self.scale.get(), 320) as isize);
+        }
+    }
+
+    /// only the graphics card draws at another resolution
+    fn graphics_changed(&self) {
+        for h in self.resolution.get() {
+            let _ = unsafe { EnableWindow(h, checked(self.card.get())) };
         }
     }
 
@@ -309,7 +333,7 @@ impl Ui {
             place(h, p(x + 10), p(y) + (p(t) - line) / 2, p(w - 20), line);
         }
         let of = |k: Kind| all.iter().filter(move |c| c.1 == k).map(|c| c.0);
-        let rows = [NAND_Y, CPU_Y, ONEBL_Y, PATCHES_Y, HDD_Y, GPU_Y - 2];
+        let rows = [NAND_Y, CPU_Y, ONEBL_Y, PATCHES_Y, HDD_Y, GPU_Y - 2, SCALE_Y - 2];
         for (h, y) in of(Kind::Label).zip(rows) {
             place(h, p(28), p(y), p(LEFT - 36), p(FIELD));
         }
@@ -333,6 +357,7 @@ impl Ui {
         flow(p(LEFT), KEYS_Y, &[self.remember.get(), self.show.get()]);
         flow(p(LEFT), LINKS_Y, &[self.create.get(), self.add.get()]);
         flow(p(LEFT), GPU_Y, &[self.card.get(), self.software.get()]);
+        flow(p(LEFT), SCALE_Y, &self.resolution.get());
         flow(p(LEFT), CHECKS_Y, &[self.skip.get(), self.full.get(), self.network.get()]);
         flow(p(28), BOTTOM_Y + 70, &[self.reset.get()]);
         place(self.status.get(), p(28), p(BOTTOM_Y), p(460), line * 4);
@@ -405,6 +430,7 @@ impl Ui {
             Kind::Link if off => (small, draw::DIM, middle, 2),
             Kind::Link if hot => (small, 0xB4F5D4, middle, 2),
             Kind::Link => (small, draw::AURORA, middle, 2),
+            _ if off => (small, draw::DIM, middle, 26),
             _ => (small, draw::TEXT, middle, 26),
         };
         let _ = self.canvas.borrow_mut().draw(
@@ -451,10 +477,15 @@ impl Ui {
                     }
                     Kind::Radio => {
                         let p = at(bx + 8.0, by + 8.0);
+                        let (mark, edge) = if off {
+                            (colour(draw::DIM, 1.0), colour(draw::BORDER, 1.0))
+                        } else {
+                            (accent, if on { accent } else { colour(draw::HOT, 1.0) })
+                        };
                         pen.dot(p, 7.5, colour(draw::FIELD, 1.0))?;
-                        pen.ring(p, 7.5, if on { accent } else { colour(draw::HOT, 1.0) })?;
+                        pen.ring(p, 7.5, edge)?;
                         if on {
-                            pen.dot(p, 4.0, accent)?;
+                            pen.dot(p, 4.0, mark)?;
                         }
                     }
                     _ => {}
@@ -564,6 +595,7 @@ impl Ui {
             hdd: text(&self.hdd),
             remember: checked(self.remember.get()),
             gpu: checked(self.card.get()),
+            scale: self.resolution.get().iter().position(|&h| checked(h)).map_or(1, |i| i as u8 + 1),
             skip_anim: checked(self.skip.get()),
             full_screen: checked(self.full.get()),
             network: checked(self.network.get()),
@@ -652,6 +684,7 @@ impl Ui {
             .args(s.arguments(&copy, &logs.join("console.log")))
             .current_dir(dir)
             .env("X360_GPU", if s.gpu { "d3d12" } else { "soft" })
+            .env("X360_D3D12_SCALE", s.scale.to_string())
             // a 1080p TV, whatever size the window starts with
             .env("X360_FIXED_EDID", "1")
             .env("SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS", "0")
@@ -817,6 +850,8 @@ impl Ui {
             self.play();
         } else if h == self.show.get() {
             self.mask();
+        } else if h == self.card.get() || h == self.software.get() {
+            self.graphics_changed();
         } else if h == self.create.get() {
             self.create_disk();
         } else if h == self.add.get() {
@@ -1041,6 +1076,7 @@ fn open() -> windows::core::Result<()> {
             add: none(),
             card: none(),
             software: none(),
+            resolution: Cell::default(),
             skip: none(),
             full: none(),
             network: none(),

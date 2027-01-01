@@ -22,6 +22,8 @@ pub struct Settings {
     pub hdd: String,
     pub remember: bool,
     pub gpu: bool,
+    /// X360_D3D12_SCALE, 1 to 3
+    pub scale: u8,
     pub skip_anim: bool,
     pub full_screen: bool,
     pub network: bool,
@@ -37,6 +39,7 @@ impl Default for Settings {
             hdd: String::new(),
             remember: true,
             gpu: true,
+            scale: 1,
             skip_anim: false,
             full_screen: false,
             network: false,
@@ -77,6 +80,7 @@ impl Settings {
             hdd: text("hdd"),
             remember: flag("remember", true),
             gpu: flag("gpu", true),
+            scale: get("scale").parse().ok().filter(|n| (1..=3).contains(n)).unwrap_or(1),
             skip_anim: flag("skipanim", false),
             full_screen: flag("fullscreen", false),
             network: flag("network", false),
@@ -89,13 +93,14 @@ impl Settings {
         let flag = |b| if b { "True" } else { "False" };
         let key = |k: &str| if self.remember { protect(k) } else { String::new() };
         format!(
-            "nand={}\r\npatches={}\r\nhdd={}\r\nremember={}\r\ngpu={}\r\nskipanim={}\r\n\
-             fullscreen={}\r\nnetwork={}\r\ncpukey={}\r\nonebl={}\r\n",
+            "nand={}\r\npatches={}\r\nhdd={}\r\nremember={}\r\ngpu={}\r\nscale={}\r\n\
+             skipanim={}\r\nfullscreen={}\r\nnetwork={}\r\ncpukey={}\r\nonebl={}\r\n",
             self.nand,
             self.patches,
             self.hdd,
             flag(self.remember),
             flag(self.gpu),
+            self.scale,
             flag(self.skip_anim),
             flag(self.full_screen),
             flag(self.network),
@@ -227,6 +232,7 @@ mod tests {
             onebl: "B".repeat(32),
             patches: r#"C:\a, b\p.bin"#.into(),
             hdd: r"C:\d\h.img".into(),
+            scale: 3,
             skip_anim: true,
             full_screen: true,
             ..Settings::default()
@@ -252,6 +258,10 @@ mod tests {
         let l = Settings::parse(&s.format());
         assert!(l.cpu_key.is_empty() && l.onebl.is_empty() && l.nand == s.nand);
         assert_eq!(Settings::parse(""), Settings::default());
+        // out of range, or not a number
+        for (t, n) in [("2", 2), ("0", 1), ("4", 1), ("-1", 1), ("300", 1), ("x", 1)] {
+            assert_eq!(Settings::parse(&format!("scale={t}\r\n")).scale, n);
+        }
     }
 
     #[test]

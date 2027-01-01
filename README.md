@@ -62,6 +62,7 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 - Runs the console on its own copy of the NAND, so your dump is never changed. What the console saves can be undone.
 - Keys are remembered only if you want, encrypted for your Windows account.
 - Creates a hard disk image, already formatted, and puts your homebrew on it: packages such as XeXMenu go with the games, programs (`.xex`) go to `Hdd:\Apps`. No homebrew is included.
+- "Resolution" draws the picture at two or three times the console's size on a Direct3D 12 card.
 - The console is offline unless you tick "Connect to the internet": online, it would use your real console's identity.
 
 **Direct3D 12 GPU** (`X360_GPU=d3d12`)
