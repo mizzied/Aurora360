@@ -3,13 +3,15 @@
  *
  * The Windows counterpart of xenos_metal.m, behind the same interface
  * (xenos_metal.h).  Like the Metal backend it relies on the GPU seeing
- * guest memory without a copy: guest RAM (one VirtualAlloc allocation)
- * and the EDRAM are opened as D3D12 heaps with
- * ID3D12Device3::OpenExistingHeapFromAddress and buffers are placed over
- * them, so resolves land in guest RAM and the CPU's software renderer and
- * the GPU share one EDRAM.  On a discrete GPU that memory is reached over
- * PCIe; a VRAM mirror kept coherent through the dirty log (Xenia's
- * approach) is a later optimisation.
+ * guest memory without a copy: guest RAM (one VirtualAlloc allocation) is
+ * opened as a D3D12 heap with ID3D12Device3::OpenExistingHeapFromAddress
+ * and a buffer is placed over it, so resolves land in guest RAM.  On a
+ * discrete GPU that memory is reached over PCIe; a VRAM mirror kept
+ * coherent through the dirty log (Xenia's approach) is a later
+ * optimisation.  The EDRAM, which every pixel reads and writes, lives in
+ * VRAM and is copied to and from g->edram when the CPU needs it (software
+ * draws, captures, snapshots); X360_D3D12_EDRAM=host keeps it in host
+ * memory too.
  *
  * Status: resolves, clears and draws run on the GPU, from the HLSL port of
  * the shader library (xenos_common.hlsl) and an HLSL dialect of the
@@ -66,7 +68,7 @@ typedef struct PendingDraw {
     D3D12_RECT sc;
 } PendingDraw;
 
-/* a guest pixel shader: DXIL, and its pipelines by (4x MSAA, depth clamp) */
+/* a guest pixel shader: DXIL, and its pipelines by (MSAA, depth clamp) */
 typedef struct PsEntry {
     void *blob;                     /* NULL: compile failed */
     size_t size;
@@ -88,6 +90,8 @@ typedef struct PsEntry {
 enum { RP_ARGS, RP_RAM, RP_EDRAM, RP_ST, RP_WRITES, RP_NWRITES };
 /* parameters of the draw root signature (XE_DRAW_RS) */
 enum { RD_DRAW, RD_RAM, RD_EDRAM, RD_ST, RD_PV, RD_IMM };
+/* why a draw went to the software renderer */
+enum { SW_PRIM, SW_MEMEXPORT, SW_SHADER, SW_SPACE };
 
 static struct {
     bool up;                        /* device and guest RAM mapping ready */
@@ -107,7 +111,11 @@ static struct {
     uint64_t fence_val;
     ID3D12Heap *ram_heap, *edram_heap;
     ID3D12Resource *ram;            /* guest RAM as a buffer (zero copy) */
-    ID3D12Resource *edram;          /* EDRAM, shared with the CPU */
+    ID3D12Resource *edram;          /* the EDRAM the GPU works on */
+    ID3D12Resource *edram_host;     /* over g->edram */
+    ID3D12Resource *edram_vram;     /* NULL: edram is edram_host */
+    bool edram_cpu;                 /* g->edram is newer than edram_vram */
+    uint64_t n_edram_copies;
     uint8_t *ram_ptr;
     size_t ram_size;
     /* register snapshots (upload heap, persistently mapped) */
@@ -137,6 +145,7 @@ static struct {
     unsigned npend, cap;
     uint64_t n_resolves, n_syncs, n_draws, n_sw_draws, n_batches;
     uint64_t n_compiles, compile_ns;
+    uint64_t sw_why[4];             /* software draws by SW_* */
 } d;
 
 #define D3D_FAIL(hr, what) \
@@ -443,14 +452,74 @@ static bool share_edram(XenosGPU *g)
         return false;
     }
     if (!open_host_memory(p, XENOS_EDRAM_SIZE, "EDRAM", &d.edram_heap,
-                          &d.edram)) {
+                          &d.edram_host)) {
         VirtualFree(p, 0, MEM_RELEASE);
         return false;
     }
     memcpy(p, g->edram, XENOS_EDRAM_SIZE);
     g_free(g->edram);
     g->edram = p;
+    d.edram = d.edram_host;
+
+    const char *e = getenv("X360_D3D12_EDRAM");
+    if (!e || strcmp(e, "host")) {
+        D3D12_HEAP_PROPERTIES hp = { .Type = D3D12_HEAP_TYPE_DEFAULT };
+        D3D12_RESOURCE_DESC rd = {
+            .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+            .Width = XENOS_EDRAM_SIZE, .Height = 1, .DepthOrArraySize = 1,
+            .MipLevels = 1, .SampleDesc.Count = 1,
+            .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        if (!D3D_FAIL(ID3D12Device_CreateCommittedResource(
+                          d.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                          D3D12_RESOURCE_STATE_COMMON, NULL,
+                          &IID_ID3D12Resource, (void **)&d.edram_vram),
+                      "EDRAM in VRAM")) {
+            d.edram = d.edram_vram;
+            d.edram_cpu = true;
+        }
+    }
     return true;
+}
+
+/*
+ * The EDRAM has one owner at a time: the GPU's copy (edram_vram) or
+ * g->edram.  Copies get a command list of their own, so the buffers start
+ * in the COMMON state and are promoted.
+ */
+static bool edram_copy(ID3D12Resource *to, ID3D12Resource *from)
+{
+    submit();
+    if (!list_open()) {
+        return false;
+    }
+    ID3D12GraphicsCommandList_CopyBufferRegion(d.cl, to, 0, from, 0,
+                                               XENOS_EDRAM_SIZE);
+    submit();
+    d.n_edram_copies++;
+    return true;
+}
+
+/* before recording GPU work that uses the EDRAM */
+static void edram_to_gpu(void)
+{
+    if (d.edram_vram && d.edram_cpu) {
+        edram_copy(d.edram_vram, d.edram_host);
+        d.edram_cpu = false;
+    }
+}
+
+/* make g->edram current; write: the CPU is going to change it */
+static void edram_to_cpu(bool write)
+{
+    wait_idle();
+    if (d.edram_vram && !d.edram_cpu) {
+        if (edram_copy(d.edram_host, d.edram_vram)) {
+            wait_idle();
+        }
+        d.edram_cpu = write;
+    }
 }
 
 static bool snapshot_ring(void)
@@ -699,6 +768,7 @@ static void record_resolve(XenosGPU *g, int x0, int y0, int x1, int y1,
         ID3D12Resource_GetGPUVirtualAddress(d.st) + st;
     ID3D12GraphicsCommandList *cl;
 
+    edram_to_gpu();
     if (!list_open()) {
         return;
     }
@@ -809,7 +879,7 @@ static bool resolve_selftest(XenosGPU *g)
         memset(ram, 0, SCRATCH);
         memcpy(g->edram, pattern, XENOS_EDRAM_SIZE);
         record_resolve(g, x0, y0, x1, y1, true, cases[c].clear, false);
-        wait_idle();
+        edram_to_cpu(true);
         /* =1: check that the test can fail (=draw: the draw test) */
         if (getenv("X360_D3D12_SELFTEST_BREAK") &&
             strcmp(getenv("X360_D3D12_SELFTEST_BREAK"), "draw")) {
@@ -987,7 +1057,7 @@ static ID3D12PipelineState *get_ps(XenosGPU *g, unsigned nsamp, bool clamp,
                 .FillMode = D3D12_FILL_MODE_SOLID,
                 .CullMode = D3D12_CULL_MODE_NONE,  /* xe_asm_vs culls */
                 .DepthClipEnable = !clamp,
-                .ForcedSampleCount = nsamp > 1 ? nsamp : 0,
+                .ForcedSampleCount = nsamp > 1 ? 4 : 0, /* see xe_cov */
             },
             .PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             .NumRenderTargets = 0,          /* the PS writes the EDRAM */
@@ -1159,6 +1229,7 @@ static void flush_draws(void)
     if (!d.npend) {
         return;
     }
+    edram_to_gpu();
     if (!list_open()) {
         d.npend = 0;
         return;
@@ -1249,28 +1320,31 @@ static bool record_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
     PendingDraw p = { 0 };
 
     if (mode != 4 && mode != 5) {
+        d.sw_why[SW_PRIM]++;
         return false;                       /* copy and other modes */
     }
     if (prim == 1) {
         return true;                        /* points: not drawn (as Metal) */
     }
     if (!nverts) {
-        return prim == 4 || prim == 5 || prim == 6 || prim == 8 || prim == 13;
-    }
-    if (nsamp == 2) {
+        if (prim == 4 || prim == 5 || prim == 6 || prim == 8 || prim == 13) {
+            return true;
+        }
+        d.sw_why[SW_PRIM]++;
         return false;
     }
     xenos_memexport_scan(g->vs, g->vs_size, &mx);
-    if (mx.em) {
-        return false;
+    if (!mx.em) {
+        xenos_memexport_scan(g->ps, g->ps_size, &mx);
     }
-    xenos_memexport_scan(g->ps, g->ps_size, &mx);
     if (mx.em) {
+        d.sw_why[SW_MEMEXPORT]++;
         return false;
     }
     vs = get_vs(g);
     ps = get_ps(g, nsamp, clamp, &info);
     if (!vs || !ps) {
+        d.sw_why[SW_SHADER]++;
         return false;
     }
 
@@ -1283,6 +1357,7 @@ static bool record_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
     uint32_t cbytes = restart ? (count * 3 * 4 + 255) & ~255u : 0;
 
     if (!ensure_space(vbytes, ibytes + cbytes)) {
+        d.sw_why[SW_SPACE]++;
         return false;
     }
     p.vs = vs;
@@ -1380,7 +1455,9 @@ static bool record_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
  * over a rectangle whose edges miss every pixel centre, drawn by the
  * software renderer and by D3D12 over a random EDRAM.  Covers the
  * translator's HLSL, xe_vs, primitive assembly, rasterisation and the ROV
- * output merger: 8888, 2_10_10_10, alpha blending and a depth test.
+ * output merger: 8888, 2_10_10_10, alpha blending, a depth test, MSAA
+ * coverage, and texture fetches (bilinear linear, point tiled) with a
+ * second vertex attribute as the coordinates.
  */
 static const uint32_t st_vs[] = {
     0x00012001, 0x00002000, 0x00000000,     /* exec_end: fetch, alu */
@@ -1390,6 +1467,25 @@ static const uint32_t st_vs[] = {
 static const uint32_t st_ps[] = {
     0x00001001, 0x00002000, 0x00000000,     /* exec_end: alu */
     0xc80f8000, 0x00000000, 0x22000000,     /* max oC0, c0, c0 */
+};
+static const uint32_t st_vs_tex[] = {
+    0x00054001, 0x00002000, 0x00000000,     /* exec_end: 2 fetches, 2 alu */
+    0x00001000, 0x00260688, 0x00000008,     /* vfetch r1, r0.x, stride 8 */
+    0x00002000, 0x00260688, 0x00000408,     /* vfetch r2, r0.x, offset 4 */
+    0xc80f803e, 0x00000000, 0xe2010101,     /* max oPos, r1, r1 */
+    0xc80f8000, 0x00000000, 0xe2020202,     /* max o0, r2, r2 */
+};
+static const uint32_t st_ps_tex[2][9] = {
+    {
+        0x00012001, 0x00002000, 0x00000000, /* exec_end: fetch, alu */
+        0x12101001, 0x00001688, 0x00000000, /* tfetch r1, r0.xy, tf1, texels,
+                                               bilinear */
+        0xc80f8000, 0x00000000, 0xe2010101, /* max oC0, r1, r1 */
+    }, {
+        0x00012001, 0x00002000, 0x00000000,
+        0x12101001, 0x00000688, 0x00000000, /* ... point */
+        0xc80f8000, 0x00000000, 0xe2010101,
+    },
 };
 
 static unsigned draw_selftest_words;
@@ -1458,6 +1554,37 @@ static bool shader_fuzz(unsigned n)
     return !fails;
 }
 
+/*
+ * The EDRAM after drawing (8, 4)-(56, 30) in one colour over a pitch-256
+ * MSAA surface at tile 0: pixel centres are on integers, and the guest's
+ * sample offsets (1/16 pixel) are those of xe_pos2 / xe_pos4.
+ */
+static void selftest_msaa_ref(uint32_t *ed, uint32_t word, unsigned ms)
+{
+    static const int8_t pos[2][4][2] = {
+        { { -4, 4 }, { 4, -4 } },
+        { { -2, -2 }, { 2, 2 }, { -6, 6 }, { 6, -6 } },
+    };
+    unsigned sxn = ms == 2 ? 2 : 1, tiles_x = (256 * sxn + 79) / 80;
+
+    for (int y = 0; y < 40; y++) {
+        for (int x = 0; x < 70; x++) {
+            for (int s = 0; s < (ms == 2 ? 4 : 2); s++) {
+                int px = x * 16 + pos[ms - 1][s][0];
+                int py = y * 16 + pos[ms - 1][s][1];
+                unsigned xs = x * sxn + (ms == 2 ? s & 1 : 0);
+                unsigned ys = y * 2 + (ms == 2 ? s >> 1 : s);
+
+                if (px > 8 * 16 && px < 56 * 16 && py > 4 * 16 &&
+                    py < 30 * 16) {
+                    ed[(ys / 16 * tiles_x + xs / 80) * 80 * 16 +
+                       ys % 16 * 80 + xs % 80] = word;
+                }
+            }
+        }
+    }
+}
+
 static bool draw_selftest(XenosGPU *g)
 {
     static const struct {
@@ -1465,6 +1592,8 @@ static bool draw_selftest(XenosGPU *g)
         uint32_t fmt, blend, depth;
         float color[4], z;
         unsigned tol;                       /* per byte (blending rounds) */
+        unsigned ms;                        /* RB_SURFACE_INFO.msaa_samples */
+        unsigned tex;                       /* 1 bilinear linear, 2 point tiled */
     } cases[] = {
         { "8888", 0, 0x00010001, 0, { 0.123f, 0.456f, 0.789f, 1.0f }, 0.25f, 0 },
         { "2_10_10_10", 2, 0x00010001, 0,
@@ -1473,13 +1602,21 @@ static bool draw_selftest(XenosGPU *g)
           { 0.123f, 0.456f, 0.789f, 0.6f }, 0.25f, 1 },
         { "8888 depth less + write", 0, 0x00010001, 0x16,
           { 0.123f, 0.456f, 0.789f, 1.0f }, 0.25f, 0 },
+        { "8888 2x MSAA", 0, 0x00010001, 0,
+          { 0.123f, 0.456f, 0.789f, 1.0f }, 0.25f, 0, 1 },
+        { "8888 4x MSAA", 0, 0x00010001, 0,
+          { 0.123f, 0.456f, 0.789f, 1.0f }, 0.25f, 0, 2 },
+        { "bilinear texture", 0, 0x00010001, 0, { 0 }, 0.25f, 1, 0, 1 },
+        { "tiled texture", 0, 0x00010001, 0, { 0 }, 0.25f, 0, 0, 2 },
     };
     /* the rectangle (8.25, 4.25)-(56.25, 30.25): 48 x 26 pixels */
     static const float xy[6][2] = {
         { 8.25f, 4.25f }, { 56.25f, 4.25f }, { 8.25f, 30.25f },
         { 56.25f, 4.25f }, { 56.25f, 30.25f }, { 8.25f, 30.25f },
     };
-    enum { SCRATCH = 4096, AREA = 48 * 26, WORDS = XENOS_EDRAM_SIZE / 4 };
+        /* scratch RAM: vertices, then a 64x32 8888 texture */
+    enum { TEX = 4096, SCRATCH = TEX + 64 * 32 * 4, AREA = 48 * 26,
+           WORDS = XENOS_EDRAM_SIZE / 4 };
     uint32_t *R = g->regs;
     uint32_t va = d.ram_size - 1024 * 1024;
     float *vtx = (float *)(d.ram_ptr + va);
@@ -1498,20 +1635,38 @@ static bool draw_selftest(XenosGPU *g)
         seed = seed * 1664525u + 1013904223u;
         pattern[i] = seed;
     }
-    memcpy(g->vs, st_vs, sizeof(st_vs));
-    g->vs_size = ARRAY_SIZE(st_vs);
-    memcpy(g->ps, st_ps, sizeof(st_ps));
-    g->ps_size = ARRAY_SIZE(st_ps);
+    memcpy((uint8_t *)vtx + TEX, pattern, SCRATCH - TEX);
 
     for (int c = 0; c < ARRAY_SIZE(cases) && ok; c++) {
         uint32_t initiator = 4 | (2 << 6) | (6 << 16);  /* list, auto, 6 */
-        int bad = 0, changed = 0;
+        int bad = 0, changed = 0, stride = cases[c].tex ? 8 : 4;
+
+        if (cases[c].tex) {
+            memcpy(g->vs, st_vs_tex, sizeof(st_vs_tex));
+            g->vs_size = ARRAY_SIZE(st_vs_tex);
+            memcpy(g->ps, st_ps_tex[cases[c].tex - 1], sizeof(st_ps_tex[0]));
+            g->ps_size = ARRAY_SIZE(st_ps_tex[0]);
+        } else {
+            memcpy(g->vs, st_vs, sizeof(st_vs));
+            g->vs_size = ARRAY_SIZE(st_vs);
+            memcpy(g->ps, st_ps, sizeof(st_ps));
+            g->ps_size = ARRAY_SIZE(st_ps);
+        }
 
         for (int v = 0; v < 6; v++) {
-            vtx[v * 4] = xy[v][0];
-            vtx[v * 4 + 1] = xy[v][1];
-            vtx[v * 4 + 2] = cases[c].z;
-            vtx[v * 4 + 3] = 1.0f;
+            /* MSAA: edges through pixel centres, between the samples */
+            float *p = &vtx[v * stride];
+            p[0] = xy[v][0] - (cases[c].ms ? 0.25f : 0.0f);
+            p[1] = xy[v][1] - (cases[c].ms ? 0.25f : 0.0f);
+            p[2] = cases[c].z;
+            p[3] = 1.0f;
+            if (cases[c].tex) {
+                /* never near a texel edge at a pixel centre; wraps in x */
+                p[4] = p[0] * 0.61f - 7.7f;
+                p[5] = p[1] * 0.43f + 0.3f;
+                p[6] = 0.0f;
+                p[7] = 1.0f;
+            }
         }
         memset(&R[0x2000], 0, 1024 * 4);
         memset(&R[0x4000], 0, 0xa00 * 4);
@@ -1535,12 +1690,28 @@ static bool draw_selftest(XenosGPU *g)
             memcpy(&R[0x4400 + k], &cases[c].color[k], 4);
         }
         R[0x4800] = va | 3;                         /* vertex fetch 0 */
-        R[0x4801] = 24 << 2;                        /* 24 dwords, no swap */
+        R[0x4801] = (6 * stride) << 2;              /* dwords, no swap */
+        /* texture fetch 1: 64x32 8_8_8_8, 2D, wrap, pitch 64 */
+        R[0x4806] = (2 << 22) | (cases[c].tex == 2 ? 1u << 31 : 0);
+        R[0x4807] = (va + TEX) | (2 << 6) | 6;
+        R[0x4808] = 63 | (31 << 13);
+        R[0x4809] = 0x688 << 1;                     /* xyzw */
+        R[0x480b] = 1 << 9;
 
         /* reference: the software renderer (d.on is still false) */
         memcpy(g->edram, pattern, XENOS_EDRAM_SIZE);
         xenos_draw(g, initiator, NULL, 0, 0, 0);
         memcpy(ref, g->edram, XENOS_EDRAM_SIZE);
+        if (cases[c].ms) {
+            /*
+             * The software renderer has no MSAA: take the colour from it
+             * and work out which samples the rectangle covers.
+             */
+            uint32_t word = ref[10 * 80 + 20];
+            memcpy(ref, pattern, XENOS_EDRAM_SIZE);
+            selftest_msaa_ref(ref, word, cases[c].ms);
+            R[0x2000] |= cases[c].ms << 16;
+        }
 
         /* D3D12 */
         memcpy(g->edram, pattern, XENOS_EDRAM_SIZE);
@@ -1551,7 +1722,7 @@ static bool draw_selftest(XenosGPU *g)
             ok = false;
             break;
         }
-        wait_idle();
+        edram_to_cpu(true);
         if (brk && !strcmp(brk, "draw")) {
             g->edram[5 * 80 + 9] ^= 0x100;      /* check that it can fail */
         }
@@ -1678,6 +1849,11 @@ bool xenos_metal_init(XenosGPU *g, void *ram, size_t ram_size)
                     "match the software renderer); draws on the GPU",
                     draw_selftest_words);
     }
+    if (!d.draw_on) {
+        edram_to_cpu(true);         /* every draw is on the CPU: share it */
+        d.edram_vram = NULL;
+        d.edram = d.edram_host;
+    }
     d.on = true;
     return true;
 }
@@ -1699,6 +1875,7 @@ bool xenos_metal_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
     ok = record_draw(g, initiator, imm, nimm, index_base, index_info);
     if (!ok) {
         d.n_sw_draws++;
+        edram_to_cpu(true);         /* the software renderer draws it */
     }
     qemu_rec_mutex_unlock(&d.lock);
     return ok;
@@ -1731,14 +1908,25 @@ void xenos_metal_sync(void)
     qemu_rec_mutex_unlock(&d.lock);
 }
 
+void xenos_metal_sync_edram(void)
+{
+    if (!d.on) {
+        return;
+    }
+    qemu_rec_mutex_lock(&d.lock);
+    edram_to_cpu(false);
+    qemu_rec_mutex_unlock(&d.lock);
+}
+
 void xenos_metal_mig_pre_save(void)
 {
-    xenos_metal_sync();
+    xenos_metal_sync_edram();
 }
 
 void xenos_metal_mig_post_load(void)
 {
     xenos_metal_sync();
+    d.edram_cpu = d.edram_vram != NULL;     /* just loaded into g->edram */
 }
 
 void xenos_metal_new_frame(void)
@@ -1778,9 +1966,13 @@ void xenos_metal_stats(char *buf, size_t len)
         return;
     }
     snprintf(buf, len, "d3d12: %" PRIu64 " draws (%" PRIu64 " batches, %"
-             PRIu64 " in software), %" PRIu64 " resolves, %" PRIu64
+             PRIu64 " in software: prim %" PRIu64 " memexport %" PRIu64
+             " shader %" PRIu64 " space %" PRIu64 "), %" PRIu64
+             " resolves, %" PRIu64
              " syncs, %" PRIu64 " shaders compiled in %" PRIu64 " ms",
-             d.n_draws, d.n_batches, d.n_sw_draws, d.n_resolves, d.n_syncs,
+             d.n_draws, d.n_batches, d.n_sw_draws, d.sw_why[SW_PRIM],
+             d.sw_why[SW_MEMEXPORT], d.sw_why[SW_SHADER], d.sw_why[SW_SPACE],
+             d.n_resolves, d.n_syncs,
              d.n_compiles, d.compile_ns / 1000000);
 }
 

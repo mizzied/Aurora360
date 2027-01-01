@@ -925,20 +925,24 @@ float4 tfetch(XE_RAM ram, StructuredBuffer<uint> st, uint slot, float2 uv,
     fx += float(offx) * 0.5f;
     fy += float(offy) * 0.5f;
     int w = int(t.width), h = int(t.height);
-    float4 c;
-    if (filter == 1u) {                             /* bilinear */
-        float x0 = fx - 0.5f, y0 = fy - 0.5f;
-        float flx = floor(x0), fly = floor(y0);
-        int ix = int(flx), iy = int(fly);
-        float ax = x0 - flx, ay = y0 - fly;
-        int xa = wrap_coord(ix, w, t.clamp_x), xb = wrap_coord(ix + 1, w, t.clamp_x);
-        int ya = wrap_coord(iy, h, t.clamp_y), yb = wrap_coord(iy + 1, h, t.clamp_y);
-        float4 t00 = texel(ram, t, xa, ya), t10 = texel(ram, t, xb, ya);
-        float4 t01 = texel(ram, t, xa, yb), t11 = texel(ram, t, xb, yb);
-        c = lerp(lerp(t00, t10, ax), lerp(t01, t11, ax), ay);
-    } else {
-        c = texel(ram, t, wrap_coord(int(floor(fx)), w, t.clamp_x),
-                  wrap_coord(int(floor(fy)), h, t.clamp_y));
+    /*
+     * One texel() in a loop, not one per tap: it is inlined with every
+     * format's decoder, and a shader with nine fetches took DXC and the
+     * driver some 15 s with five copies each (the guest's D3D then reports
+     * a hung GPU).
+     */
+    bool linear_ = filter == 1u;
+    float x0 = linear_ ? fx - 0.5f : fx, y0 = linear_ ? fy - 0.5f : fy;
+    float flx = floor(x0), fly = floor(y0);
+    float ax = x0 - flx, ay = y0 - fly;
+    uint taps = linear_ ? 4u : 1u;
+    float4 c = (float4)0.0f;
+    [loop] for (uint k = 0u; k < taps; k++) {
+        int dx = int(k & 1u), dy = int(k >> 1);
+        float wt = linear_ ? (dx != 0 ? ax : 1.0f - ax) *
+                             (dy != 0 ? ay : 1.0f - ay) : 1.0f;
+        c += wt * texel(ram, t, wrap_coord(int(flx) + dx, w, t.clamp_x),
+                        wrap_coord(int(fly) + dy, h, t.clamp_y));
     }
     return tex_finish(t, c);
 }
@@ -1427,6 +1431,20 @@ uint rbreg(StructuredBuffer<uint> st, uint r)
 
 void guest_main(inout XeIO io, XE_RAM ram, StructuredBuffer<uint> st);
 
+/*
+ * Guest sample mask from the rasteriser's.  D3D12 cannot force 2 samples
+ * and has fixed positions, so both MSAA modes rasterise with 4 (D3D's
+ * standard pattern: (-2,-6) (6,-2) (-6,2) (2,6) / 16 px) and each guest
+ * sample takes the host sample in its quadrant (xe_pos2, xe_pos4).
+ */
+uint xe_cov(uint c, uint nsamp)
+{
+    if (nsamp == 4u) {
+        return (c & 1u) | ((c >> 2) & 2u) | (c & 4u) | ((c << 2) & 8u);
+    }
+    return nsamp == 2u ? ((c >> 2) & 1u) | (c & 2u) : 1u;
+}
+
 #define ED_LD(a) (g_edram[(a)])
 #define ED_ST(a, v) (g_edram[(a)] = (v))
 
@@ -1469,7 +1487,7 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
             uint nsamp = ms == 0u ? 1u : ms == 1u ? 2u : 4u;
             uint sxn = ms >= 2u ? 2u : 1u, syn = ms >= 1u ? 2u : 1u;
             uint px = uint(vin.pos.x), py = uint(vin.pos.y);
-            uint cov = nsamp == 1u ? 1u : (cov_in & ((1u << nsamp) - 1u));
+            uint cov = xe_cov(cov_in, nsamp);
             bool dfloat = ((di >> 16) & 1u) != 0u;
             uint mode = reg(g_st, 0x2205u);
             float poff = 0.0f;
@@ -1515,7 +1533,7 @@ void xe_ps(XeV2F vin, uint cov_in : SV_Coverage)
     uint nsamp = ms == 0u ? 1u : ms == 1u ? 2u : 4u;
     uint sxn = ms >= 2u ? 2u : 1u, syn = ms >= 1u ? 2u : 1u;
     uint px = uint(vin.pos.x), py = uint(vin.pos.y);
-    uint cov = nsamp == 1u ? 1u : (cov_in & ((1u << nsamp) - 1u));
+    uint cov = xe_cov(cov_in, nsamp);
     float4 c0 = io.o[0];
 
     /* alpha test (RB_COLORCONTROL / RB_ALPHA_REF) */

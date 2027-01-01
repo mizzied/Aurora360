@@ -233,7 +233,7 @@ static void begin(XenosGPU *g)
     cap.mem =
         g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
     cap.gpu_written = g_array_new(false, false, sizeof(uint32_t));
-    xenos_metal_sync();
+    xenos_metal_sync_edram();
     rec(XCAP_EDRAM, g->edram, XENOS_EDRAM_SIZE, NULL, 0);
     cap.active = true;
     fprintf(stderr, "xenos-capture: recording %d frame(s) to %s\n", cap.frames,

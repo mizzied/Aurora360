@@ -44,8 +44,17 @@ bool xenos_metal_enabled(void);
 bool xenos_metal_draw(XenosGPU *g, uint32_t initiator, const uint32_t *imm,
                       unsigned nimm, uint32_t index_base, uint32_t index_info);
 void xenos_metal_resolve(XenosGPU *g, int x0, int y0, int x1, int y1);
-/* Wait until all recorded GPU work has reached memory/EDRAM. */
+/*
+ * Wait until all recorded GPU work has reached memory.  g->edram is only
+ * current after xenos_metal_sync_edram (the Direct3D 12 backend keeps the
+ * EDRAM in VRAM) or when xenos_metal_draw has just returned false.
+ */
 void xenos_metal_sync(void);
+#ifdef CONFIG_XENOS_D3D12
+void xenos_metal_sync_edram(void);
+#else
+static inline void xenos_metal_sync_edram(void) { xenos_metal_sync(); }
+#endif
 void xenos_metal_mig_pre_save(void);
 void xenos_metal_mig_post_load(void);
 void xenos_metal_new_frame(void);
@@ -75,6 +84,7 @@ static inline bool xenos_metal_draw(XenosGPU *g, uint32_t initiator,
 static inline void xenos_metal_resolve(XenosGPU *g, int x0, int y0, int x1,
                                        int y1) {}
 static inline void xenos_metal_sync(void) {}
+static inline void xenos_metal_sync_edram(void) {}
 static inline void xenos_metal_mig_pre_save(void) {}
 static inline void xenos_metal_mig_post_load(void) {}
 static inline void xenos_metal_new_frame(void) {}
