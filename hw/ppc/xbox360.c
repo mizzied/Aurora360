@@ -2745,8 +2745,10 @@ static void sfcx_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
             s->sfcx_reg[SFCX_STATUS / 4] |= 1;          /* busy */
             timer_mod(s->sfcx_timer,
                       qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 1000);
-            qatomic_set(&s->sfcx_due, get_clock() + 25 * SCALE_US);
-            qemu_sem_post(&s->sfcx_sem);
+            if (!CGETENV("X360_SFCX_TIMER")) {    /* debugging: timer only */
+                qatomic_set(&s->sfcx_due, get_clock() + 25 * SCALE_US);
+                qemu_sem_post(&s->sfcx_sem);
+            }
         } else if (s->sfcx_reg[SFCX_CONFIG / 4] & 0x4) {
             s->sfcx_reg[SFCX_STATUS / 4] |= 0x100;
             x360_route_irq(s, 0x44, 0x18);
@@ -4163,6 +4165,9 @@ static void x360_vbl_tick(void *opaque)
 {
     Xbox360MachineState *s = opaque;
     uint32_t *mask = &s->gpu[0x6540 / 4];
+    static uint64_t synced_draws;
+    static unsigned still;                  /* vertical blanks since a flip */
+    bool flip;
 
     s->vbl_count++;
     smc_ir_pump(s);
@@ -4176,9 +4181,18 @@ static void x360_vbl_tick(void *opaque)
                 c[3] - lc[3], c[4] >> 20);
         memcpy(lc, c, sizeof(lc));
     }
-    if (s->gpu[0x6110 / 4] != s->flip_base) {      /* new frame shown */
+    flip = s->gpu[0x6110 / 4] != s->flip_base;
+    still = flip ? 0 : still + 1;
+    if (flip) {                             /* new frame shown */
         s->flip_base = s->gpu[0x6110 / 4];
         s->flips++;
+    }
+    /*
+     * Some programs (XeXMenu) draw every frame into the same front buffer.
+     * They never flip, so go by the vertical blank while they draw.
+     */
+    if (flip || (still >= 6 && s->xg.draws != synced_draws)) {
+        synced_draws = s->xg.draws;
         xenos_capture_flip();               /* frame boundary for captures */
         x360_ram_dirty_sync();              /* CPU writes -> texture epochs */
         xenos_metal_new_frame();
