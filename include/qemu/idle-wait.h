@@ -1,6 +1,7 @@
 /*
  * Wait on / wake a 32-bit word with a short timeout (vCPU idle sleeps).
- * macOS: os_sync_wait_on_address (14.4+); Windows: WaitOnAddress;
+ * macOS: os_sync_wait_on_address (14.4+); Windows: a high resolution timer
+ * and an event (util/idle-wait-win32.c);
  * elsewhere nanosleep polling.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -34,23 +35,9 @@ static inline void qemu_idle_wake(uint32_t *addr)
     }
 }
 #elif defined(_WIN32)
-/*
- * WaitOnAddress (synchronization.lib, already linked into libqemuutil) only
- * has millisecond timeouts; round up so a short wait still yields the CPU.
- * qemu_idle_wake ends the wait early.
- */
-static inline void qemu_idle_wait(uint32_t *addr, uint32_t val,
-                                  uint64_t timeout_ns)
-{
-    uint64_t ms = (timeout_ns + 999999) / 1000000;
-
-    WaitOnAddress(addr, &val, sizeof(val), (DWORD)MIN(ms, INFINITE - 1));
-}
-
-static inline void qemu_idle_wake(uint32_t *addr)
-{
-    WakeByAddressSingle(addr);
-}
+/* half a millisecond at least; qemu_idle_wake ends the wait early */
+void qemu_idle_wait(uint32_t *addr, uint32_t val, uint64_t timeout_ns);
+void qemu_idle_wake(uint32_t *addr);
 #else
 static inline void qemu_idle_wait(uint32_t *addr, uint32_t val,
                                   uint64_t timeout_ns)

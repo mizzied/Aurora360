@@ -57,6 +57,7 @@
 #include "qemu/log.h"
 #include "qemu/bitops.h"
 #include "qemu/guest-random.h"
+#include "qemu/idle-wait.h"
 #include "qapi/error.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
@@ -244,6 +245,7 @@ struct Xbox360MachineState {
     QemuMutex gpu_mu;
     QemuCond gpu_cond;
     bool gpu_kick, gpu_threaded;
+    uint32_t gpu_seq;               /* counts kicks (qemu_idle_wait) */
     int cp_in_run;                  /* CP thread inside xe_cp_run (snapshots) */
     XenosGPU xg;                    /* renderer (shaders, EDRAM) */
     uint64_t cp_bin_mask, cp_bin_select;
@@ -1776,6 +1778,7 @@ static void iic_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         }
         case 0x60:                  /* EOI */
         case 0x68: {                /* EOI and set task priority */
+            x360_cp_wake();         /* the handler has told the CP it ran */
             /*
              * Lock-free when the owning thread EOIs its own controller (only
              * it acks and EOIs, so inservice has a single writer) and no
@@ -3689,8 +3692,17 @@ static void x360_gpu_kick(Xbox360MachineState *s)
 {
     qemu_mutex_lock(&s->gpu_mu);
     s->gpu_kick = true;
+    qatomic_inc(&s->gpu_seq);
     qemu_cond_signal(&s->gpu_cond);
     qemu_mutex_unlock(&s->gpu_mu);
+    qemu_idle_wake(&s->gpu_seq);
+}
+
+void x360_cp_wake(void)
+{
+    if (x360_state && qatomic_read(&x360_state->cp_waiting)) {
+        x360_gpu_kick(x360_state);
+    }
 }
 
 static void *x360_gpu_thread_fn(void *opaque)
@@ -3707,10 +3719,12 @@ static void *x360_gpu_thread_fn(void *opaque)
              * A WAIT_REG_MEM is pending (a fence the GPU writes, or an ack
              * the CPU writes): re-check every 50 us instead of every 1 ms.
              * Each frame's swap handshake goes through two such waits, and
-             * the coarse polling cost a few ms of the 16.7 ms frame.
+             * the coarse polling cost a few ms of the 16.7 ms frame.  On
+             * Windows it is every 500 us, and x360_cp_wake ends the sleep.
              */
+            uint32_t seq = qatomic_read(&s->gpu_seq);
             qemu_mutex_unlock(&s->gpu_mu);
-            g_usleep(50);
+            qemu_idle_wait(&s->gpu_seq, seq, 50000);
             qemu_mutex_lock(&s->gpu_mu);
         } else if (!s->gpu_kick) {
             qemu_cond_timedwait(&s->gpu_cond, &s->gpu_mu, 1);
@@ -4424,6 +4438,15 @@ static void x360_vbl_tick(void *opaque)
                 }
             }
         }
+    }
+    if ((CGETENV("X360_PERF") || x360_tl()) && s->vbl_count == 1) {
+        /*
+         * A write to the log can take 2 ms on Windows: in one go, so that
+         * the numbers do not show the time it takes to print them.
+         */
+        setvbuf(stderr, NULL, _IOFBF, 4 * MiB);
+    } else if (!(s->vbl_count % 120) && !x360_tl()) {
+        fflush(stderr);
     }
     if (CGETENV("X360_PERF") && !(s->vbl_count % 120)) {
         static uint64_t last_flips, last_draws;

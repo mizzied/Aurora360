@@ -21,6 +21,8 @@ bool x360_ram_tracks_cpu(void);
 void x360_ram_gpu_resolved(uint32_t addr, uint32_t len);
 uint32_t x360_ram_changed_epoch(uint32_t addr);
 bool x360_ram_cpu_dirty(uint32_t addr);
+/* something the command processor may be waiting for has happened */
+void x360_cp_wake(void);
 
 /* what xenos_metal_scanout did */
 typedef enum XenosScanout {

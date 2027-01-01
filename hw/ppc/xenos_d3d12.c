@@ -431,6 +431,7 @@ static void after_run(XeAfter *a)
         a->fn(a->opaque);
     } else {
         stl_le_phys(&address_space_memory, a->addr, a->val);
+        x360_cp_wake();
     }
     g_free(a);
 }

@@ -224,11 +224,16 @@ void HELPER(xenon_pause)(CPUPPCState *env)
      */
     /*
      * Futex wait opt-in (X360_IDLE_FUTEX=1): it has been seen to lose a
-     * cross-CPU wakeup, so it stays off by default.
+     * cross-CPU wakeup, so it stays off by default.  Not on Windows, where
+     * a nanosleep of 10 us takes 1 to 2 ms: an interrupt would wait for it.
      */
     int nslp = qatomic_read(&xenon_idle_nanosleep);
     if (unlikely(nslp < 0)) {
+#ifdef _WIN32
+        nslp = getenv("X360_IDLE_NANOSLEEP") != NULL;
+#else
         nslp = getenv("X360_IDLE_FUTEX") == NULL;
+#endif
         qatomic_set(&xenon_idle_nanosleep, nslp);
     }
     qatomic_set(&cs->idle_sleeping, 1);
