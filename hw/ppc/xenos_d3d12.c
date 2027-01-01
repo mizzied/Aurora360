@@ -948,14 +948,14 @@ static bool resolve_selftest(XenosGPU *g)
  * vertex ring; primitive assembly is a vertex shader reading them back
  * (xe_asm_vs); the guest pixel shader does the render backend's work on
  * the EDRAM through a rasterizer ordered view (xe_ps).  No render targets
- * are bound: 4x MSAA uses a forced sample count (target-independent
- * rasterization).  Draws are batched as on Metal: the vertex kernels of a
+ * are bound: 2x and 4x MSAA use a forced sample count of 4 (target-
+ * independent rasterization, see xe_cov).  Draws are batched as on Metal: the vertex kernels of a
  * batch, one barrier, then its draws, in order.
  *
- * Not here yet (those draws use the software renderer): memory export,
- * 2x MSAA (D3D12 has no forced sample count of 2), and Metal's host
- * render targets and host textures, which are optimisations.  Guest
- * shaders compile on first use, on the command processor thread.
+ * Not here yet: memory export (those draws use the software renderer),
+ * and Metal's host render targets and host textures, which are
+ * optimisations.  Guest shaders compile on first use, on the command
+ * processor thread.
  */
 
 static uint64_t hash_code(const uint32_t *c, unsigned n, uint64_t seed)
