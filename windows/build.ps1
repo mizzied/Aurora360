@@ -42,6 +42,14 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
     }
     & $bash -lc 'make -j$(nproc) qemu-system-ppc64.exe'
+    if ($LASTEXITCODE -ne 0) {
+        # ar cannot update an existing thin archive on Windows ("ar:
+        # libqemuutil.a: No such file or directory"): remove the generated
+        # archives and let the build make them again, once.
+        Write-Host "Build failed; removing generated archives and retrying"
+        Get-ChildItem -Recurse -File -Filter *.a | Remove-Item -Force
+        & $bash -lc 'make -j$(nproc) qemu-system-ppc64.exe'
+    }
     if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
 } finally {
     Pop-Location
@@ -50,3 +58,37 @@ try {
 # QEMU's build target keeps its name; Aurora360.exe is a copy of it.
 Copy-Item -Force "$build\qemu-system-ppc64.exe" "$build\Aurora360.exe"
 Write-Host "Built $build\Aurora360.exe (a copy of qemu-system-ppc64.exe)"
+
+# The MSYS2 DLLs it uses, next to it, so that it starts without MSYS2 on
+# PATH (also by double-clicking the launcher).
+Push-Location $build
+try {
+    # MSYS2's SDL2 is sdl2-compat, which loads SDL3.dll at run time, where
+    # ldd does not see it.
+    $sdl3 = Join-Path $Msys2 "ucrt64\bin\SDL3.dll"
+    $dlls = @(& $bash -lc 'ldd Aurora360.exe /ucrt64/bin/SDL3.dll 2>/dev/null' |
+        Where-Object { $_ -match '^\s*(\S+\.dll) =>' } |
+        ForEach-Object { Join-Path $Msys2 "ucrt64\bin\$($Matches[1])" } |
+        Where-Object { Test-Path $_ })   # the rest are Windows' own
+    if (Test-Path $sdl3) { $dlls += $sdl3 }
+    $dlls = @($dlls | Sort-Object -Unique)
+    if (-not $dlls) { throw "could not list the DLLs Aurora360.exe needs" }
+} finally {
+    Pop-Location
+}
+foreach ($dll in $dlls) { Copy-Item -Force $dll $build }
+Write-Host "Copied $(@($dlls).Count) DLLs from MSYS2"
+
+# The launcher, with the C# compiler that comes with Windows.
+$csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$launcher = Join-Path $build "Aurora360 Launcher.exe"
+if (Test-Path $csc) {
+    & $csc /nologo /target:winexe /platform:x64 /optimize+ "/out:$launcher" `
+        /r:System.dll /r:System.Core.dll /r:System.Drawing.dll `
+        /r:System.Windows.Forms.dll /r:System.Security.dll `
+        (Join-Path $src "windows\launcher\Launcher.cs")
+    if ($LASTEXITCODE -ne 0) { throw "launcher build failed ($LASTEXITCODE)" }
+    Write-Host "Built $launcher"
+} else {
+    Write-Warning "No .NET Framework C# compiler: launcher not built"
+}

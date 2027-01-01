@@ -32,6 +32,7 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 | XeLL Reloaded (homebrew) | Boots on the Corona board and reaches its menu: video, network, USB, the controller, and the key vault read from the NAND |
 | GPU on Direct3D 12 | Resolves, clears and draws, including 2x and 4x MSAA, run on the GPU and are checked at every start. Memory-export draws still run in software |
 | Boot animation | Runs, with a pause of several seconds at its start while its shaders compile. `skip-bootanim=on` skips the animation |
+| Controls | An Xbox controller (XInput, with Guide button and rumble) or the keyboard. Key presses reach the dashboard; the controller code has only been tested with a simulated controller so far |
 | Falcon and Jasper boards | Their boot chain has not been tested on Windows |
 | Games | Not tested yet |
 
@@ -50,6 +51,14 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 - **RGH consoles:** `glitch=on` lets CB_A accept a modified CB_B, as the glitch does on hardware. `rgh-patches=` applies the xeBuild patch file for your board (for example `patches_g2corona.bin`).
 - **Signature checks:** `rsa-bypass=on` makes the bootloader's RSA signature checks pass. Aurora360 does not include the public key they need, so a Corona RGH image needs this option to boot.
 - **Homebrew:** `-kernel` starts XeLL or another homebrew image the way a glitched console hands over to it. No 1BL key needed.
+
+**Launcher** (`Aurora360 Launcher.exe`)
+
+- Pick your NAND dump, type your keys and press Play. It names the console and dashboard, and finds J-Runner's `cpukey.txt` and the xeBuild patch file when they are where J-Runner puts them.
+- Checks that both keys belong to the dump before it starts.
+- Runs the console on its own copy of the NAND, so your dump is never changed. What the console saves can be undone.
+- Keys are remembered only if you want, encrypted for your Windows account.
+- The console is offline unless you tick "Connect to the internet": online, it would use your real console's identity.
 
 **Direct3D 12 GPU** (`X360_GPU=d3d12`)
 
@@ -91,14 +100,17 @@ powershell -ExecutionPolicy Bypass -File .\windows\setup-msys2.ps1
 powershell -ExecutionPolicy Bypass -File .\windows\build.ps1
 ```
 
-`setup-msys2.ps1` installs the compiler and libraries into MSYS2 (once; add `-WithXma` for FFmpeg and XMA audio). `build.ps1` builds `build-win\Aurora360.exe`; add `-Reconfigure` after changing options. It is a copy of `qemu-system-ppc64.exe`, the name QEMU gives the program, and both work the same.
+`setup-msys2.ps1` installs the compiler and libraries into MSYS2 (once; add `-WithXma` for FFmpeg and XMA audio). `build.ps1` builds `build-win\Aurora360.exe` and `build-win\Aurora360 Launcher.exe`, and copies the DLLs they need next to them; add `-Reconfigure` after changing options. It is a copy of `qemu-system-ppc64.exe`, the name QEMU gives the program, and both work the same.
 
 ## Running
 
-Run from a PowerShell window in the repository, with MSYS2's DLLs on the path:
+**The easy way:** double-click `build-win\Aurora360 Launcher.exe`, choose your NAND dump, enter your keys and press Play. Close the console's window to switch it off.
+
+Controls: an Xbox controller, or the keyboard: arrows, Enter or A = A, Esc or B = B, X, Y, Space = Start, Tab = Back, G = Guide, Q and E = LB and RB, 1 and 3 = LT and RT. Ctrl+Alt+F switches to full screen and back. If the window holds your mouse, Ctrl+Alt+G frees it.
+
+**From the command line**, in a PowerShell window in the repository:
 
 ```powershell
-$env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
 $env:X360_GPU = "d3d12"
 ```
 
@@ -139,7 +151,6 @@ With Direct3D 12 on an RTX 5070, the dashboard runs at about 35 fps and the boot
 
 - Asynchronous shader compilation on Direct3D 12, to remove the pauses, and a texture cache
 - Try games
-- Xbox controllers on Windows through XInput (the emulated pad has no Windows input yet)
 - An x86-64 recompiler for the CPU
 - Memory-export draws on the GPU (in software for now)
 
@@ -147,6 +158,7 @@ With Direct3D 12 on an RTX 5070, the dashboard runs at about 35 fps and the boot
 
 - **Windows:** a native build with MSYS2 UCRT64, and Windows versions of the platform code QEMU-360 added for macOS (for example how idle vCPUs wait).
 - **Direct3D 12 GPU:** a new backend (`hw/ppc/xenos_d3d12.c`), the shader library ported from Metal to HLSL (`hw/ppc/xenos_common.hlsl`), and an HLSL output for the shader translator.
+- **Launcher and controls:** a Windows launcher (`windows/launcher`) and Xbox controller input through XInput.
 - **Corona board:** board detection from the NAND, a Vejle CPU model, Corona PCI and GPU IDs, the Corona NAND layout and its SMC version.
 
 Every change is a commit on the `windows-port` branch on top of QEMU-360, and each commit message says what it does and why.
