@@ -28,10 +28,12 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 |---|---|
 | Windows build | Builds cleanly with MSYS2 UCRT64 (GCC) |
 | Your console's boot chain | A Corona RGH2 NAND (dashboard 17559, CB 13121) boots through its own bootloaders, hypervisor and kernel, starts DashLaunch 3.21 and reaches the Xbox 360 dashboard |
-| Speed | With Direct3D 12 on an RTX 5070, about 35 fps in the dashboard and about 20 fps in the boot animation. About 2 fps with the software renderer when last measured |
+| Speed | With Direct3D 12 on an RTX 5070 and a Ryzen 7 9800X3D: the dashboard at its full 60 fps, the boot animation at about 30. From pressing Play, the dashboard is up after about 32 seconds, or 19 without the boot animation. About 2 fps with the software renderer when last measured |
 | XeLL Reloaded (homebrew) | Boots on the Corona board and reaches its menu: video, network, USB, the controller, and the key vault read from the NAND |
 | GPU on Direct3D 12 | Resolves, clears and draws, including 2x and 4x MSAA, run on the GPU and are checked at every start. Memory-export draws still run in software |
-| Boot animation | Runs, with a pause of several seconds at its start while its shaders compile. `skip-bootanim=on` skips the animation |
+| Homebrew on the hard disk | Simple 360 NAND Flasher runs from a hard disk image made by the launcher, started by DashLaunch's `launch.ini`. Packages such as XeXMenu are not tested yet |
+| Picture | The console sees a 1080p TV. The dashboard itself draws at 1280x720, as on a real console, and is scaled smoothly to the window or the full screen |
+| Boot animation | Runs. The first time, it pauses for several seconds while its shaders compile; they are kept for later starts. `skip-bootanim=on` skips the animation |
 | Controls | An Xbox controller (XInput, with Guide button and rumble) or the keyboard. Key presses reach the dashboard; the controller code has only been tested with a simulated controller so far |
 | Falcon and Jasper boards | Their boot chain has not been tested on Windows |
 | Games | Not tested yet |
@@ -58,11 +60,13 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 - Checks that both keys belong to the dump before it starts.
 - Runs the console on its own copy of the NAND, so your dump is never changed. What the console saves can be undone.
 - Keys are remembered only if you want, encrypted for your Windows account.
+- Creates a hard disk image, already formatted, and puts your homebrew on it: packages such as XeXMenu go with the games, programs (`.xex`) go to `Hdd:\Apps`. No homebrew is included.
 - The console is offline unless you tick "Connect to the internet": online, it would use your real console's identity.
 
 **Direct3D 12 GPU** (`X360_GPU=d3d12`)
 
-- Guest memory is shared with the graphics card with no copies. The Xenos GPU's EDRAM lives in video memory and is copied back only when the CPU needs it.
+- Guest memory is shared with the graphics card with no copies. What the graphics card uses most lives in video memory: the Xenos GPU's EDRAM, and a copy of the textures in use, renewed when the console changes them.
+- Compiled shaders and pipelines are kept in `%LOCALAPPDATA%\Aurora360\shaders`, so they compile once.
 - Guest shaders are translated to HLSL and compiled with DXC the first time they are used. The pixel shader does the render backend's work on the EDRAM through rasterizer ordered views, so blending, depth, stencil and MSAA behave like the Xbox 360's.
 - At every start, test draws and resolves run on the GPU and on the software renderer, and the results are compared (MSAA, which the software renderer does not have, is compared with computed coverage). Anything that does not match stays in software.
 - Without `X360_GPU=d3d12`, or on a card without ROV support, the software renderer draws everything.
@@ -130,7 +134,7 @@ J-Runner ships XeLL Reloaded as `xeBuild\data\xell-gggggg.bin`.
 .\build-win\Aurora360.exe -M "xbox360,nand=nand-copy.bin,onebl-key=<1BL key>,cpu-key=<CPU key>,glitch=on,rsa-bypass=on,rgh-patches=patches_g2corona.bin" -display sdl -serial stdio
 ```
 
-The picture stops for several seconds when the boot animation starts, while its shaders compile. Add `,skip-bootanim=on` after the patch file to skip the animation.
+The first time, the picture stops for several seconds when the boot animation starts, while its shaders compile. Add `,skip-bootanim=on` after the patch file to skip the animation. Do not skip it if DashLaunch starts an app by itself (`Default` in `launch.ini`): the app does not start then.
 
 Add a hard disk with `-drive if=none,id=x360hdd,file=hdd.img,format=raw` (create one with `qemu-img create -f raw hdd.img 20G` and format it from the dashboard) and the network with `-netdev user,id=n0 -net nic,netdev=n0,model=xbox360-enet`.
 
@@ -145,11 +149,11 @@ Every machine option, device and environment variable is in [`docs/system/ppc/xb
 
 ## Performance
 
-With Direct3D 12 on an RTX 5070, the dashboard runs at about 35 fps and the boot animation at about 20 fps. The software renderer ran at about 2 fps when last measured. The CPU runs through QEMU's TCG translator: QEMU-360's fast recompiler (xrec) generates ARM64 code and is not available on x86-64 PCs. GPU shaders are compiled the first time they are seen, which shows as stutters, and as a pause of several seconds when the boot animation starts.
+With Direct3D 12 on an RTX 5070 and a Ryzen 7 9800X3D, the dashboard runs at its full 60 fps and the boot animation at about 30 fps. The software renderer ran at about 2 fps when last measured. The CPU runs through QEMU's TCG translator: QEMU-360's fast recompiler (xrec) generates ARM64 code and is not available on x86-64 PCs. GPU shaders are compiled the first time they are ever seen, which shows as stutters, and as a pause of several seconds in the first boot animation.
 
 ## Roadmap
 
-- Asynchronous shader compilation on Direct3D 12, to remove the pauses, and a texture cache
+- Asynchronous shader compilation on Direct3D 12, to remove the pauses the first time, and a cache of decoded textures
 - Try games
 - An x86-64 recompiler for the CPU
 - Memory-export draws on the GPU (in software for now)

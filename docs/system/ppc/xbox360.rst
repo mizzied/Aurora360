@@ -86,7 +86,8 @@ Machine options
   Make CD's RSA signature checks pass (QEMU has no 1BL public key).
 
 ``skip-bootanim=on``
-  Don't start the boot animation.
+  Don't start the boot animation.  An app that DashLaunch starts by itself
+  (`Default` in `launch.ini`) hangs while loading with this on.
 
 Booting
 -------
