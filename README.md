@@ -22,16 +22,16 @@ Aurora360 does not include any Microsoft code, keys or system software. You need
 
 ## Status
 
-Aurora360 is early and slow. This is what has been run on Windows so far, as of 1 January 2027:
+Aurora360 is early. This is what has been run on Windows so far, as of 1 January 2027:
 
 | | |
 |---|---|
 | Windows build | Builds cleanly with MSYS2 UCRT64 (GCC) |
 | Your console's boot chain | A Corona RGH2 NAND (dashboard 17559, CB 13121) boots through its own bootloaders, hypervisor and kernel, starts DashLaunch 3.21 and reaches the Xbox 360 dashboard |
-| Speed | About 2 fps with the software renderer and about 4 fps with Direct3D 12 when last measured |
+| Speed | With Direct3D 12 on an RTX 5070, about 35 fps in the dashboard and about 20 fps in the boot animation. About 2 fps with the software renderer when last measured |
 | XeLL Reloaded (homebrew) | Boots on the Corona board and reaches its menu: video, network, USB, the controller, and the key vault read from the NAND |
-| GPU on Direct3D 12 | Resolves, clears and draws run on the GPU and are checked against the software renderer at every start |
-| Boot animation | Runs with the software renderer. With Direct3D 12 the console reports a hung GPU; `skip-bootanim=on` skips the animation |
+| GPU on Direct3D 12 | Resolves, clears and draws, including 2x and 4x MSAA, run on the GPU and are checked at every start. Memory-export draws still run in software |
+| Boot animation | Runs, with a pause of several seconds at its start while its shaders compile. `skip-bootanim=on` skips the animation |
 | Falcon and Jasper boards | Their boot chain has not been tested on Windows |
 | Games | Not tested yet |
 
@@ -53,9 +53,9 @@ Aurora360 is early and slow. This is what has been run on Windows so far, as of 
 
 **Direct3D 12 GPU** (`X360_GPU=d3d12`)
 
-- Guest memory and the GPU's EDRAM are shared with the graphics card with no copies.
-- Guest shaders are translated to HLSL and compiled with DXC the first time they are used. The pixel shader does the render backend's work on the EDRAM through rasterizer ordered views, so blending, depth and stencil behave like the Xbox 360's.
-- At every start, test draws and resolves run on the GPU and on the software renderer, and the results are compared. Anything that does not match stays in software.
+- Guest memory is shared with the graphics card with no copies. The Xenos GPU's EDRAM lives in video memory and is copied back only when the CPU needs it.
+- Guest shaders are translated to HLSL and compiled with DXC the first time they are used. The pixel shader does the render backend's work on the EDRAM through rasterizer ordered views, so blending, depth, stencil and MSAA behave like the Xbox 360's.
+- At every start, test draws and resolves run on the GPU and on the software renderer, and the results are compared (MSAA, which the software renderer does not have, is compared with computed coverage). Anything that does not match stays in software.
 - Without `X360_GPU=d3d12`, or on a card without ROV support, the software renderer draws everything.
 
 **Tools**
@@ -115,10 +115,10 @@ J-Runner ships XeLL Reloaded as `xeBuild\data\xell-gggggg.bin`.
 **Your console's boot chain** (RGH console):
 
 ```powershell
-.\build-win\Aurora360.exe -M "xbox360,nand=nand-copy.bin,onebl-key=<1BL key>,cpu-key=<CPU key>,glitch=on,rsa-bypass=on,rgh-patches=patches_g2corona.bin,skip-bootanim=on" -display sdl -serial stdio
+.\build-win\Aurora360.exe -M "xbox360,nand=nand-copy.bin,onebl-key=<1BL key>,cpu-key=<CPU key>,glitch=on,rsa-bypass=on,rgh-patches=patches_g2corona.bin" -display sdl -serial stdio
 ```
 
-`skip-bootanim=on` is there because the boot animation does not work with Direct3D 12 yet. To see the animation, leave it out and use the software renderer (`$env:X360_GPU = "soft"`).
+The picture stops for several seconds when the boot animation starts, while its shaders compile. Add `,skip-bootanim=on` after the patch file to skip the animation.
 
 Add a hard disk with `-drive if=none,id=x360hdd,file=hdd.img,format=raw` (create one with `qemu-img create -f raw hdd.img 20G` and format it from the dashboard) and the network with `-netdev user,id=n0 -net nic,netdev=n0,model=xbox360-enet`.
 
@@ -133,16 +133,15 @@ Every machine option, device and environment variable is in [`docs/system/ppc/xb
 
 ## Performance
 
-Slow: about 2 fps with the software renderer and about 4 fps with Direct3D 12 when last measured, so the dashboard is not comfortable to use yet. The CPU runs through QEMU's TCG translator: QEMU-360's fast recompiler (xrec) generates ARM64 code and is not available on x86-64 PCs. GPU shaders are compiled the first time they are seen, which shows as short stutters.
+With Direct3D 12 on an RTX 5070, the dashboard runs at about 35 fps and the boot animation at about 20 fps. The software renderer ran at about 2 fps when last measured. The CPU runs through QEMU's TCG translator: QEMU-360's fast recompiler (xrec) generates ARM64 code and is not available on x86-64 PCs. GPU shaders are compiled the first time they are seen, which shows as stutters, and as a pause of several seconds when the boot animation starts.
 
 ## Roadmap
 
-- Get the boot animation running on Direct3D 12
-- Make the dashboard fast enough to use, then try games
-- A texture cache and asynchronous shader compilation on Direct3D 12
+- Asynchronous shader compilation on Direct3D 12, to remove the pauses, and a texture cache
+- Try games
 - Xbox controllers on Windows through XInput (the emulated pad has no Windows input yet)
 - An x86-64 recompiler for the CPU
-- Memory-export draws and 2x MSAA on the GPU (in software for now)
+- Memory-export draws on the GPU (in software for now)
 
 ## What Aurora360 adds to QEMU-360
 
