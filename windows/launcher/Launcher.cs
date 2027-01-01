@@ -383,12 +383,10 @@ namespace Aurora360
                               "xeBuild patches (patches_*.bin)|patches_*.bin|All files|*.*");
             Note("For RGH consoles. Leave it empty for an unmodified NAND.");
             hdd = PathRow("Hard &disk", s.Hdd, "Disk images (*.img)|*.img|All files|*.*");
-            LinkLabel make = new LinkLabel();
-            make.Text = "Create a 20 GB hard disk...";
-            make.AutoSize = true;
-            make.Margin = new Padding(3, 0, 3, 10);
+            LinkLabel make = Link("Create a hard disk..."), add = Link("Add XeXMenu or another app...");
             make.LinkClicked += delegate { CreateDisk(); };
-            grid.Controls.Add(make, 1, row++);
+            add.LinkClicked += delegate { AddApp(); };
+            FlowRow(make, add);
 
             gpu = new ComboBox();
             gpu.DropDownStyle = ComboBoxStyle.DropDownList;
@@ -400,6 +398,8 @@ namespace Aurora360
 
             skipAnim = Check("S&kip the boot animation", s.SkipAnim);
             fullScreen = Check("&Full screen", s.FullScreen);
+            tip.SetToolTip(fullScreen, "The picture fills the screen. Ctrl+Alt+F " +
+                           "switches between full screen and a window.");
             network = Check("Connect to the &internet", s.Network);
             tip.SetToolTip(network, "Off: the console cannot reach Xbox Live with your " +
                            "console's identity.");
@@ -497,6 +497,15 @@ namespace Aurora360
             c.AutoSize = true;
             c.Margin = new Padding(3, 3, 12, 3);
             return c;
+        }
+
+        static LinkLabel Link(string text)
+        {
+            LinkLabel l = new LinkLabel();
+            l.Text = text;
+            l.AutoSize = true;
+            l.Margin = new Padding(3, 0, 12, 0);
+            return l;
         }
 
         void FlowRow(params Control[] cs)
@@ -655,6 +664,8 @@ namespace Aurora360
                 i.RedirectStandardError = true;
                 i.WorkingDirectory = dir;
                 i.EnvironmentVariables["X360_GPU"] = s.Gpu ? "d3d12" : "soft";
+                /* a 1080p TV, whatever size the window starts with */
+                i.EnvironmentVariables["X360_FIXED_EDID"] = "1";
                 i.EnvironmentVariables["SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS"] = "0";
 
                 string log = Path.Combine(logs, "aurora360.log");
@@ -722,24 +733,6 @@ namespace Aurora360
             }
         }
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle h,
-            uint code, IntPtr inb, int inl, IntPtr outb, int outl, out int ret, IntPtr ov);
-
-        /* an empty image that takes disk space only as it fills up */
-        public static void CreateSparse(string path, long size)
-        {
-            using (FileStream f = new FileStream(path, FileMode.CreateNew)) {
-                int ret;
-                if (!DeviceIoControl(f.SafeFileHandle, 0x900c4 /* FSCTL_SET_SPARSE */,
-                                     IntPtr.Zero, 0, IntPtr.Zero, 0, out ret, IntPtr.Zero)) {
-                    throw new IOException("This drive cannot hold a growing disk image " +
-                                          "(it needs NTFS).");
-                }
-                f.SetLength(size);
-            }
-        }
-
         void CreateDisk()
         {
             using (SaveFileDialog d = new SaveFileDialog()) {
@@ -754,12 +747,40 @@ namespace Aurora360
                     return;
                 }
                 try {
-                    CreateSparse(d.FileName, 20L << 30);
+                    Fatx.Create(d.FileName, 20L << 30);
                     hdd.Text = d.FileName;
-                    Say("Created. Format it in the dashboard: Settings, System, Storage.", false);
+                    Say("Created, 20 GB. It takes space on your PC only as it fills up.", false);
                 } catch (Exception e) {
                     File.Delete(d.FileName);
                     Say(e.Message, true);
+                }
+            }
+        }
+
+        void AddApp()
+        {
+            string image = hdd.Text.Trim();
+            if (running != null) {
+                Say("Switch the console off first.", true);
+                return;
+            }
+            if (!File.Exists(image)) {
+                Say("Create a hard disk first: apps are kept on it.", true);
+                return;
+            }
+            using (OpenFileDialog d = new OpenFileDialog()) {
+                d.Title = "Choose an Xbox 360 package (XeXMenu) or an app's default.xex";
+                d.Filter = "Packages and programs|*|Programs (*.xex)|*.xex";
+                if (d.ShowDialog(this) != DialogResult.OK) {
+                    return;
+                }
+                try {
+                    Cursor = Cursors.WaitCursor;
+                    Say(Fatx.AddApp(image, d.FileName), false);
+                } catch (Exception e) {
+                    Say(e.Message, true);
+                } finally {
+                    Cursor = Cursors.Default;
                 }
             }
         }

@@ -41,14 +41,15 @@ try {
         & $bash -lc "../configure $($cfg -join ' ')"
         if ($LASTEXITCODE -ne 0) { throw "configure failed ($LASTEXITCODE)" }
     }
-    & $bash -lc 'make -j$(nproc) qemu-system-ppc64.exe'
-    if ($LASTEXITCODE -ne 0) {
-        # ar cannot update an existing thin archive on Windows ("ar:
-        # libqemuutil.a: No such file or directory"): remove the generated
-        # archives and let the build make them again, once.
-        Write-Host "Build failed; removing generated archives and retrying"
+    $make = 'make -j$(nproc) qemu-system-ppc64.exe 2>&1 | tee build.log; exit ${PIPESTATUS[0]}'
+    & $bash -lc $make
+    if ($LASTEXITCODE -ne 0 -and
+        (Select-String -Quiet -Path build.log -Pattern '^ar: .*\.a: No such file')) {
+        # ar cannot update an existing thin archive on Windows: remove the
+        # generated archives and let the build make them again, once.
+        Write-Host "Removing generated archives and retrying"
         Get-ChildItem -Recurse -File -Filter *.a | Remove-Item -Force
-        & $bash -lc 'make -j$(nproc) qemu-system-ppc64.exe'
+        & $bash -lc $make
     }
     if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
 } finally {
@@ -86,7 +87,7 @@ if (Test-Path $csc) {
     & $csc /nologo /target:winexe /platform:x64 /optimize+ "/out:$launcher" `
         /r:System.dll /r:System.Core.dll /r:System.Drawing.dll `
         /r:System.Windows.Forms.dll /r:System.Security.dll `
-        (Join-Path $src "windows\launcher\Launcher.cs")
+        (Join-Path $src "windows\launcher\*.cs")
     if ($LASTEXITCODE -ne 0) { throw "launcher build failed ($LASTEXITCODE)" }
     Write-Host "Built $launcher"
 } else {
