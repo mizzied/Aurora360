@@ -17,6 +17,17 @@ uint32_t x360_ram_epoch_now(void);
 uint32_t x360_ram_written_epoch(uint32_t addr, uint32_t len);
 void x360_ram_gpu_wrote(uint32_t addr, uint32_t len);
 bool x360_ram_tracks_cpu(void);
+/* for a backend that keeps its resolves at a higher resolution as well */
+void x360_ram_gpu_resolved(uint32_t addr, uint32_t len);
+uint32_t x360_ram_changed_epoch(uint32_t addr);
+bool x360_ram_cpu_dirty(uint32_t addr);
+
+/* what xenos_metal_scanout did */
+typedef enum XenosScanout {
+    XENOS_SCANOUT_NONE,         /* nothing: show what is in guest RAM */
+    XENOS_SCANOUT_NEW,          /* wrote a new picture */
+    XENOS_SCANOUT_SAME,         /* the last picture is still to be shown */
+} XenosScanout;
 
 /*
  * Host GPU backend tunables, set from X360_CTL by xbox360.c on every host.
@@ -34,6 +45,26 @@ extern unsigned xenos_metal_defs_gen;
 extern unsigned xenos_metal_framelog;
 extern unsigned xenos_metal_swlog;
 extern int xenos_metal_vsconc;       /* X360_CTL vsconc=0|1 */
+
+#ifdef CONFIG_XENOS_D3D12
+/* internal resolution: host pixels per guest pixel and axis (1, 2 or 3) */
+unsigned xenos_metal_scale(void);
+/*
+ * The front buffer at that scale: w x h guest pixels at (vx, vy) of the
+ * tiled 32bpp surface at base (pitch in pixels), into dst.  Call it
+ * without the BQL; only the display thread may.
+ */
+XenosScanout xenos_metal_scanout(uint32_t base, unsigned pitch, int vx, int vy,
+                                 int w, int h, uint8_t *dst, int stride);
+#else
+static inline unsigned xenos_metal_scale(void) { return 1; }
+static inline XenosScanout xenos_metal_scanout(uint32_t base, unsigned pitch,
+                                               int vx, int vy, int w, int h,
+                                               uint8_t *dst, int stride)
+{
+    return XENOS_SCANOUT_NONE;
+}
+#endif
 
 #if defined(CONFIG_DARWIN) || defined(CONFIG_XENOS_D3D12)
 /* a host GPU backend: xenos_metal.m (macOS) or xenos_d3d12.c (Windows) */

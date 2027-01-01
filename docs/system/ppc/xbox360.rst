@@ -348,6 +348,14 @@ Display
 ``X360_FIXED_EDID=1``
   Don't derive the display's resolution from the window size.
 
+``X360_D3D12_SCALE=<n>``
+  Internal resolution of the Direct3D 12 backend: render ``n`` x ``n``
+  pixels (1 to 3, default 1) for each of the guest's and show a picture
+  that much larger.  Guest memory keeps the guest's resolution, and so do
+  textures the guest did not render, such as the glyphs of its text.  Use
+  it with ``X360_FIXED_EDID=1``: otherwise the larger window asks the guest
+  for a larger display mode.
+
 ``X360_NO_EDID=1``
   No display on the DDC bus.
 

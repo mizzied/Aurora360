@@ -60,6 +60,7 @@
 #include "qapi/error.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
+#include "system/physmem.h"
 #include "system/reset.h"
 #include "system/system.h"
 #include "system/cpus.h"
@@ -1321,6 +1322,7 @@ static const MemoryRegionOps smcctl_ops = {
 static MemoryRegion *x360_ram_mr;
 static uint32_t *x360_page_epoch;               /* per 4 KiB page */
 static uint32_t *x360_chunk_epoch;              /* max over the chunk */
+static uint32_t *x360_page_changed;             /* x360_ram_changed_epoch */
 static uint32_t x360_epoch = 1;
 
 /*
@@ -1339,6 +1341,7 @@ static void x360_ram_track_init(MemoryRegion *ram)
     x360_page_epoch = g_new0(uint32_t, X360_RAM_SIZE >> 12);
     x360_chunk_epoch =
         g_new0(uint32_t, X360_RAM_SIZE >> X360_EPOCH_CHUNK_SHIFT);
+    x360_page_changed = g_new0(uint32_t, X360_RAM_SIZE >> 12);
     qemu_mutex_init(&x360_epoch_lock);
     const char *e = getenv("X360_TEXDIRTY");
     x360_track_cpu = !(e && !atoi(e));
@@ -1365,8 +1368,7 @@ uint32_t x360_ram_epoch_now(void)
     return qatomic_load_acquire(&x360_epoch);
 }
 
-/* the GPU (or a software path) wrote guest RAM directly */
-void x360_ram_gpu_wrote(uint32_t addr, uint32_t len)
+static void x360_ram_mark(uint32_t addr, uint32_t len, bool changed)
 {
     if (!x360_page_epoch || !len) {
         return;
@@ -1375,9 +1377,45 @@ void x360_ram_gpu_wrote(uint32_t addr, uint32_t len)
     len = MIN(len, X360_RAM_SIZE - addr);
     qemu_mutex_lock(&x360_epoch_lock);
     uint32_t e = x360_epoch + 1;
+    if (changed) {
+        for (uint32_t p = addr >> 12; p <= (addr + len - 1) >> 12; p++) {
+            qatomic_set(&x360_page_changed[p], e);
+        }
+    }
     x360_epoch_mark(addr >> 12, (addr + len - 1) >> 12, e);
     qatomic_store_release(&x360_epoch, e);
     qemu_mutex_unlock(&x360_epoch_lock);
+}
+
+/* the GPU (or a software path) wrote guest RAM directly */
+void x360_ram_gpu_wrote(uint32_t addr, uint32_t len)
+{
+    x360_ram_mark(addr, len, true);
+}
+
+/* the same for a resolve whose result the backend also keeps elsewhere */
+void x360_ram_gpu_resolved(uint32_t addr, uint32_t len)
+{
+    x360_ram_mark(addr, len, false);
+}
+
+/*
+ * Epoch of the last write to addr's page that changed it behind the
+ * backend's back: x360_ram_written_epoch without x360_ram_gpu_resolved and
+ * without coherency requests, which the guest also makes for memory that
+ * only the GPU wrote (after every resolve).
+ */
+uint32_t x360_ram_changed_epoch(uint32_t addr)
+{
+    return qatomic_read(&x360_page_changed[(addr & (X360_RAM_SIZE - 1)) >> 12]);
+}
+
+/* did the CPU or a device write addr's page since the last displayed frame? */
+bool x360_ram_cpu_dirty(uint32_t addr)
+{
+    return physical_memory_get_dirty_flag(
+        memory_region_get_ram_addr(x360_ram_mr) + (addr & (X360_RAM_SIZE - 1)),
+        DIRTY_MEMORY_VGA);
 }
 
 /* fold the pages the CPU/devices wrote since the last call into the epochs */
@@ -1399,6 +1437,7 @@ static void x360_ram_dirty_sync(void)
         }
         for (uint64_t a = c; a < c + chunk; a += 4096) {
             if (memory_region_snapshot_get_dirty(x360_ram_mr, snap, a, 4096)) {
+                qatomic_set(&x360_page_changed[a >> 12], e);
                 x360_epoch_mark(a >> 12, a >> 12, e);
                 any = true;
             }
@@ -2977,8 +3016,8 @@ static void xe_reg_write(Xbox360MachineState *s, uint32_t idx, uint32_t v)
                     XR(XREG_COHER_SIZE_HOST), v);
         }
         /* (sizes are bytes, as in Xenia; size 0 names no range) */
-        x360_ram_gpu_wrote(XR(XREG_COHER_BASE_HOST) & 0x1fffffff,
-                           XR(XREG_COHER_SIZE_HOST));
+        x360_ram_mark(XR(XREG_COHER_BASE_HOST) & 0x1fffffff,
+                      XR(XREG_COHER_SIZE_HOST), false);
         /*
          * A cache flush/invalidate request: the status stays busy until the
          * GPU work before it has completed (the guest polls the busy bit,
@@ -3658,6 +3697,7 @@ static void *x360_gpu_thread_fn(void *opaque)
 {
     Xbox360MachineState *s = opaque;
 
+    rcu_register_thread();          /* x360_ram_cpu_dirty */
     xenos_metal_on_cp_thread = true;
 
     for (;;) {
@@ -4624,6 +4664,13 @@ static bool gpu_gfx_update(void *opaque)
     }
     DisplaySurface *ds;
     size_t fbsize;
+    /*
+     * The host GPU may render more pixels than the guest asks for; the
+     * picture then is sc times as large, also while it shows something
+     * that exists only at the guest's resolution, so that the window does
+     * not change size.
+     */
+    int sc = xenos_metal_scale();
 
     if (CGETENV("X360_NOGFX")) {            /* debugging: no display copy */
         return true;
@@ -4637,12 +4684,14 @@ static bool gpu_gfx_update(void *opaque)
         vx = vy = 0;
     }
     ds = qemu_console_surface(s->con);
-    if (!ds || surface_width(ds) != w || surface_height(ds) != h) {
-        qemu_console_resize(s->con, w, h);
+    if (!ds || surface_width(ds) != w * sc || surface_height(ds) != h * sc) {
+        qemu_console_resize(s->con, w * sc, h * sc);
         ds = qemu_console_surface(s->con);
+        xenos_metal_scanout(0, 0, 0, 0, 0, 0, NULL, 0);     /* draw it anew */
     }
     if (!base) {
-        memset(surface_data(ds), 0, surface_stride(ds) * h);
+        xenos_metal_scanout(0, 0, 0, 0, 0, 0, NULL, 0);     /* not shown */
+        memset(surface_data(ds), 0, surface_stride(ds) * h * sc);
         qemu_console_update_full(s->con);
         return true;
     }
@@ -4665,6 +4714,8 @@ static bool gpu_gfx_update(void *opaque)
         uint8_t *dst = surface_data(ds);
         int stride = surface_stride(ds);
         bool unlocked = false;
+        XenosScanout scan = XENOS_SCANOUT_NONE;
+        g_autofree uint32_t *line = sc > 1 ? g_new(uint32_t, w) : NULL;
 
         if (keep_bql < 0) {
             keep_bql = getenv("X360_GFX_BQL") != NULL;
@@ -4673,8 +4724,12 @@ static bool gpu_gfx_update(void *opaque)
             bql_unlock();
             unlocked = true;
         }
-        for (int oy = 0; oy < h; oy++) {
-            uint32_t *row = (uint32_t *)(dst + oy * stride) - vx;
+        if (sc > 1) {
+            scan = xenos_metal_scanout(base, tw, vx, vy, w, h, dst, stride);
+        }
+        for (int oy = 0; oy < h && scan == XENOS_SCANOUT_NONE; oy++) {
+            uint32_t *to = line ? line : (uint32_t *)(dst + oy * stride);
+            uint32_t *row = to - vx;
             int y = oy + vy;
             /* 32x32 tiled layout used by libxenon's console and D3D */
             size_t ybase = (size_t)(y >> 5) * 32 * tw + ((y & 1) << 2) +
@@ -4690,9 +4745,21 @@ static bool gpu_gfx_update(void *opaque)
                     }
                 }
             }
+            if (line) {                     /* repeat every pixel */
+                uint32_t *out = (uint32_t *)(dst + oy * sc * stride);
+                for (int x = 0; x < w * sc; x++) {
+                    out[x] = line[x / sc];
+                }
+                for (int k = 1; k < sc; k++) {
+                    memcpy(dst + (oy * sc + k) * stride, out, w * sc * 4);
+                }
+            }
         }
         if (unlocked) {
             bql_lock();
+        }
+        if (scan == XENOS_SCANOUT_SAME) {
+            return true;
         }
     }
     qemu_console_update_full(s->con);
