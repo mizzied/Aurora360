@@ -31,7 +31,7 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 | Speed | With Direct3D 12 on an RTX 5070 and a Ryzen 7 9800X3D: the dashboard at its full 60 fps, the boot animation at about 30. From pressing Play, the dashboard is up after about 32 seconds, or 19 without the boot animation. About 2 fps with the software renderer when last measured |
 | XeLL Reloaded (homebrew) | Boots on the Corona board and reaches its menu: video, network, USB, the controller, and the key vault read from the NAND |
 | GPU on Direct3D 12 | Resolves, clears and draws, including 2x and 4x MSAA, run on the GPU and are checked at every start. Memory-export draws still run in software |
-| Homebrew on the hard disk | Simple 360 NAND Flasher runs from a hard disk image made by the launcher, started by DashLaunch's `launch.ini`. Packages such as XeXMenu are not tested yet |
+| Homebrew on the hard disk | From a hard disk image made by the launcher: XeXMenu 1.2 is listed with the games in the dashboard, starts, and its menu works with the controller. Without a profile on the console, a sign-in box over a black screen comes first: press B. Simple 360 NAND Flasher also runs, started by DashLaunch's `launch.ini` |
 | Picture | The console sees a 1080p TV. The dashboard itself draws at 1280x720, as on a real console, and is scaled smoothly to the window or the full screen |
 | Boot animation | Runs. The first time, it pauses for several seconds while its shaders compile; they are kept for later starts. `skip-bootanim=on` skips the animation |
 | Controls | An Xbox controller (XInput, with Guide button and rumble) or the keyboard. Key presses reach the dashboard; the controller code has only been tested with a simulated controller so far |
@@ -56,6 +56,7 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 
 **Launcher** (`Aurora360 Launcher.exe`)
 
+- One program of about half a megabyte, written in Rust, under a moving aurora. The sky is drawn by the processor and stands still while the console runs or another window is in front, so the graphics card stays free.
 - Pick your NAND dump, type your keys and press Play. It names the console and dashboard, and finds J-Runner's `cpukey.txt` and the xeBuild patch file when they are where J-Runner puts them.
 - Checks that both keys belong to the dump before it starts.
 - Runs the console on its own copy of the NAND, so your dump is never changed. What the console saves can be undone.
@@ -82,7 +83,7 @@ Aurora360 is early. This is what has been run on Windows so far, as of 1 January
 - Windows 10 or 11, 64-bit
 - A Direct3D 12 graphics card with a recent driver. GPU draws need rasterizer ordered views (ROV), which current NVIDIA, AMD and Intel cards have. Tested on an RTX 5070
 - The DirectX shader compiler (DXC): the Windows SDK has it, or put `dxcompiler.dll` and `dxil.dll` next to the exe
-- [MSYS2](https://www.msys2.org) to build it
+- [MSYS2](https://www.msys2.org) to build it, and [Rust](https://rustup.rs) (with the Visual Studio C++ build tools) for the launcher
 - From your own console: a NAND dump, the CPU key, and for the full boot chain the 1BL key
 
 ## Keys
@@ -134,7 +135,7 @@ J-Runner ships XeLL Reloaded as `xeBuild\data\xell-gggggg.bin`.
 .\build-win\Aurora360.exe -M "xbox360,nand=nand-copy.bin,onebl-key=<1BL key>,cpu-key=<CPU key>,glitch=on,rsa-bypass=on,rgh-patches=patches_g2corona.bin" -display sdl -serial stdio
 ```
 
-The first time, the picture stops for several seconds when the boot animation starts, while its shaders compile. Add `,skip-bootanim=on` after the patch file to skip the animation. Do not skip it if DashLaunch starts an app by itself (`Default` in `launch.ini`): the app does not start then.
+The first time, the picture stops for several seconds when the boot animation starts, while its shaders compile. Add `,skip-bootanim=on` after the patch file to skip the animation. In tests, about one start in twelve stayed on a black screen without the animation (3 of 37): close the window and start again. An app that DashLaunch starts by itself (`Default` in `launch.ini`) did not start without it either.
 
 Add a hard disk with `-drive if=none,id=x360hdd,file=hdd.img,format=raw` (create one with `qemu-img create -f raw hdd.img 20G` and format it from the dashboard) and the network with `-netdev user,id=n0 -net nic,netdev=n0,model=xbox360-enet`.
 
